@@ -14,6 +14,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity() {
     private val actionUsbPerm = "com.zeronet.bridge.USB_PERMISSION"
@@ -56,7 +57,12 @@ class MainActivity : AppCompatActivity() {
         layout.addView(btn)
         setContentView(layout)
 
-        registerReceiver(usbReceiver, IntentFilter(actionUsbPerm), RECEIVER_NOT_EXPORTED)
+        ContextCompat.registerReceiver(
+            this,
+            usbReceiver,
+            IntentFilter(actionUsbPerm),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
         checkAndAttachAccessory()
     }
 
@@ -70,9 +76,8 @@ class MainActivity : AppCompatActivity() {
         if (usbManager.hasPermission(accessory)) {
             startBridge(accessory)
         } else {
-            val pi = PendingIntent.getBroadcast(
-                this, 0, Intent(actionUsbPerm), PendingIntent.FLAG_MUTABLE
-            )
+            val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+            val pi = PendingIntent.getBroadcast(this, 0, Intent(actionUsbPerm), flags)
             usbManager.requestPermission(accessory, pi)
         }
     }
