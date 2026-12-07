@@ -3,37 +3,46 @@ name: Build & Verify USB-ZeroNet-Bridge
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  verify-protocol:
-    name: Verify Wire Protocol & Mux
+  verify-protocol-js:
+    name: T1 Cross-Language Wire Vectors (JS)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: Run protocol framing & USB chunk reassembly test
+      - name: Verify shared testvectors/wire_frames.json in JS
         run: node scripts/verify_protocol.mjs
 
   build-rust-linux:
-    name: Build Rust (Linux x86_64)
+    name: T1+T2+T3+T4 Rust Linux + E2E Gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install libusb development libraries
+      - name: Install libusb, zstd, and iproute2 (ss)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libusb-1.0-0-dev pkg-config
+          sudo apt-get install -y libusb-1.0-0-dev pkg-config zstd iproute2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Run unit tests (zeronet-proto)
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: T1 Run Rust unit + cross-language testvectors tests
         run: cargo test --workspace
       - name: Build release binaries (pc-host & relay-server)
         run: cargo build --release --workspace
+      - name: T2+T3+T4 Run hardwareless E2E gate (Auth, E2EE, Wire-Tap, PTY, HTTP 200, Desktop 1fps, Zero-Port)
+        run: node scripts/e2e_gate.mjs
       - name: Upload Linux binaries
         uses: actions/upload-artifact@v4
         with:
@@ -49,6 +58,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
       - name: Build release binaries
         run: cargo build --release --workspace
       - name: Upload Windows binaries
@@ -60,20 +71,23 @@ jobs:
             target/release/relay-server.exe
 
   build-android-gateway:
-    name: Build Android Gateway APK
+    name: T1+T5 Build & Unit-Test Android Gateway APK
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+      - name: T1 Run Kotlin WireFrameTest against shared testvectors/wire_frames.json
+        working-directory: android-gateway
+        run: gradle testDebugUnitTest --no-daemon --stacktrace
       - name: Assemble Debug APK
         working-directory: android-gateway
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug --no-daemon --stacktrace
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
@@ -91,3 +105,28 @@ jobs:
       - name: Syntax check main.js
         working-directory: pc-isolated-browser
         run: node --check main.js
+
+  publish-release:
+    name: Publish Unauthenticated Release Artifacts (APK + Binaries)
+    needs: [verify-protocol-js, build-rust-linux, build-rust-windows, build-android-gateway, check-isolated-browser]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Flatten release assets
+        run: |
+          mkdir -p release-assets
+          cp dist/rust-linux-x86_64/pc-host release-assets/pc-host-linux-x86_64
+          cp dist/rust-linux-x86_64/relay-server release-assets/relay-server-linux-x86_64
+          cp dist/rust-windows-x86_64/pc-host.exe release-assets/pc-host-windows-x86_64.exe
+          cp dist/rust-windows-x86_64/relay-server.exe release-assets/relay-server-windows-x86_64.exe
+          cp dist/android-gateway-debug-apk/*.apk release-assets/android-gateway-debug.apk
+      - name: Publish GitHub Release (latest-ci)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-ci
+          name: "Latest CI Build (APK + Linux/Windows Binaries)"
+          make_latest: true
+          files: release-assets/*

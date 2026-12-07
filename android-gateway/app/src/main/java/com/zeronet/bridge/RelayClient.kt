@@ -13,6 +13,7 @@ import java.util.concurrent.TimeUnit
 class RelayClient(
     private val relayUrl: String,
     private val deviceId: String,
+    private val authToken: String,
     private val onInboundFrame: (ByteArray) -> Unit
 ) {
     private val client = OkHttpClient.Builder()
@@ -27,6 +28,7 @@ class RelayClient(
                 val reg = JSONObject()
                     .put("role", "gateway")
                     .put("device_id", deviceId)
+                    .put("token", authToken)
                     .toString()
                 webSocket.send(reg)
             }

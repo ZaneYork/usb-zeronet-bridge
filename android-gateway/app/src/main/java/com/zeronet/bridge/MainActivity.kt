@@ -21,6 +21,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var relayInput: EditText
     private lateinit var deviceInput: EditText
+    private lateinit var tokenInput: EditText
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -33,6 +34,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) && acc != null) {
                     startBridge(acc)
+                } else {
+                    statusText.text = "USB 配件授权被拒绝，请重新点击连接并在弹窗中允许。"
                 }
             }
         }
@@ -44,16 +47,27 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 48, 48, 48)
         }
-        statusText = TextView(this).apply { text = "等待 USB 连接..." }
-        relayInput = EditText(this).apply { setText("wss://relay.example.com:8443") }
-        deviceInput = EditText(this).apply { setText("offline-pc-01") }
+        statusText = TextView(this).apply { text = "正在检测 USB AOA 配件..." }
+        relayInput = EditText(this).apply {
+            hint = "中继地址 (wss://...)"
+            setText("wss://relay.example.com:8443")
+        }
+        deviceInput = EditText(this).apply {
+            hint = "设备 ID"
+            setText("offline-pc-01")
+        }
+        tokenInput = EditText(this).apply {
+            hint = "中继鉴权令牌 (Auth Token)"
+            setText("")
+        }
         val btn = Button(this).apply {
-            text = "连接 USB 配件并启动网关"
+            text = "检测 USB 配件并启动网关"
             setOnClickListener { checkAndAttachAccessory() }
         }
         layout.addView(statusText)
         layout.addView(relayInput)
         layout.addView(deviceInput)
+        layout.addView(tokenInput)
         layout.addView(btn)
         setContentView(layout)
 
@@ -67,10 +81,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkAndAttachAccessory() {
-        val usbManager = getSystemService(USB_SERVICE) as UsbManager
-        val accessory = usbManager.accessoryList?.firstOrNull()
+        val usbManager = getSystemService(USB_SERVICE) as? UsbManager
+        if (usbManager == null) {
+            statusText.text = "当前设备不支持 USB 管理服务（降级模式：仅可配置参数）。"
+            return
+        }
+        val accessory = runCatching { usbManager.accessoryList?.firstOrNull() }.getOrNull()
         if (accessory == null) {
-            statusText.text = "未检测到 USB AOA 配件，请先插线并在 PC 端启动 pc-host"
+            statusText.text = "未检测到 USB AOA 配件（若当前为模拟器或未连接数据线属正常现象；请使用真机插线并在 PC 端运行 pc-host）。"
             return
         }
         if (usbManager.hasPermission(accessory)) {
@@ -83,17 +101,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startBridge(accessory: UsbAccessory) {
+        val token = tokenInput.text.toString().trim()
+        if (token.length < 8) {
+            statusText.text = "请先填写至少 8 位的中继鉴权令牌（Auth Token）。"
+            return
+        }
         statusText.text = "已授权 USB AOA，正在启动网桥服务..."
         val svc = Intent(this, BridgeService::class.java).apply {
             putExtra(UsbManager.EXTRA_ACCESSORY, accessory)
-            putExtra("relay_url", relayInput.text.toString())
-            putExtra("device_id", deviceInput.text.toString())
+            putExtra("relay_url", relayInput.text.toString().trim())
+            putExtra("device_id", deviceInput.text.toString().trim())
+            putExtra("auth_token", token)
         }
         startForegroundService(svc)
     }
 
     override fun onDestroy() {
-        unregisterReceiver(usbReceiver)
+        runCatching { unregisterReceiver(usbReceiver) }
         super.onDestroy()
     }
 }

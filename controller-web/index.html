@@ -5,27 +5,28 @@
   <title>ZeroNet 外部远程控制端</title>
   <style>
     body { font-family: system-ui, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; display: flex; flex-direction: column; height: 100vh; }
-    header { display: flex; gap: 10px; padding: 10px 16px; background: #1e293b; align-items: center; }
-    input, button { padding: 7px 12px; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #fff; }
+    header { display: flex; gap: 8px; padding: 10px 16px; background: #1e293b; align-items: center; flex-wrap: wrap; }
+    input, button { padding: 7px 10px; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #fff; }
     button { background: #3b82f6; border: none; cursor: pointer; }
     main { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; padding: 12px; flex: 1; min-height: 0; }
-    .panel { background: #1e293b; border-radius: 8px; padding: 10px; display: flex; flex-direction: column; }
-    canvas { width: 100%; height: 100%; background: #020617; border-radius: 6px; }
-    pre { flex: 1; overflow: auto; background: #020617; padding: 10px; border-radius: 6px; font-size: 13px; }
+    .panel { background: #1e293b; border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+    canvas { width: 100%; height: 100%; background: #020617; border-radius: 6px; cursor: crosshair; }
+    pre { flex: 1; overflow: auto; background: #020617; padding: 10px; border-radius: 6px; font-size: 13px; margin: 0; }
   </style>
 </head>
 <body>
   <header>
     <strong>ZeroNet 远程控制端</strong>
-    <input id="relay" value="ws://127.0.0.1:8443" size="28" />
-    <input id="devId" value="offline-pc-01" size="16" />
+    <input id="relay" value="ws://127.0.0.1:8443" size="24" placeholder="Relay URL" />
+    <input id="devId" value="offline-pc-01" size="14" placeholder="Device ID" />
+    <input id="token" type="password" value="" size="16" placeholder="Auth Token" />
     <button onclick="connectRelay()">连接离线 PC</button>
     <span id="status">未连接</span>
   </header>
   <main>
     <div class="panel">
-      <div>远程桌面画面（点击画面可发送鼠标事件）</div>
-      <canvas id="screen" width="1280" height="720"></canvas>
+      <div>远程桌面画面 <span id="fps">（等待 0x02 帧...）</span></div>
+      <canvas id="screen" width="320" height="180"></canvas>
     </div>
     <div class="panel">
       <div>远程 PTY 终端</div>
@@ -38,6 +39,8 @@
   </main>
   <script>
     let ws = null;
+    let frameCount = 0;
+
     function encodeFrame(channelId, streamType, flags, payloadBytes) {
       const buf = new ArrayBuffer(12 + payloadBytes.length);
       const view = new DataView(buf);
@@ -51,33 +54,73 @@
       return buf;
     }
 
+    function renderRgbaToCanvas(width, height, rgbaBytes) {
+      const canvas = document.getElementById('screen');
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      const ctx = canvas.getContext('2d');
+      const imgData = new ImageData(new Uint8ClampedArray(rgbaBytes), width, height);
+      ctx.putImageData(imgData, 0, 0);
+      frameCount++;
+      document.getElementById('fps').textContent = `已渲染帧数: ${frameCount} (${width}x${height})`;
+    }
+
     function connectRelay() {
-      const url = document.getElementById('relay').value;
-      const deviceId = document.getElementById('devId').value;
+      const url = document.getElementById('relay').value.trim();
+      const deviceId = document.getElementById('devId').value.trim();
+      const token = document.getElementById('token').value.trim();
       ws = new WebSocket(url);
       ws.binaryType = 'arraybuffer';
       ws.onopen = () => {
-        ws.send(JSON.stringify({ role: 'controller', device_id: deviceId }));
-        document.getElementById('status').textContent = '已连接中继';
-        const openPty = new TextEncoder().encode(JSON.stringify({
-          type: 'OpenChannel', channel_id: 2, stream_type: 'PtyTerminal', target: null
-        }));
-        ws.send(encodeFrame(0, 0x01, 0x01, openPty));
+        ws.send(JSON.stringify({ role: 'controller', device_id: deviceId, token }));
+        document.getElementById('status').textContent = '已发送鉴权...';
       };
       ws.onmessage = (ev) => {
+        if (typeof ev.data === 'string') {
+          const msg = JSON.parse(ev.data);
+          if (msg.error) {
+            document.getElementById('status').textContent = `鉴权失败: ${msg.error}`;
+          } else if (msg.status === 'authenticated') {
+            document.getElementById('status').textContent = '已鉴权连接中继';
+          }
+          return;
+        }
         if (ev.data instanceof ArrayBuffer && ev.data.byteLength >= 12) {
           const view = new DataView(ev.data);
           const streamType = view.getUint8(6);
           const payload = new Uint8Array(ev.data, 12);
-          if (streamType === 0x03) {
+          if (streamType === 0x02) {
+            // Render decoded ScreenFrame RGBA pixels onto canvas
+            try {
+              const evObj = JSON.parse(new TextDecoder().decode(payload));
+              if (evObj.kind === 'ScreenFrame' && evObj.rgba_b64) {
+                const raw = Uint8Array.from(atob(evObj.rgba_b64), c => c.charCodeAt(0));
+                renderRgbaToCanvas(evObj.width, evObj.height, raw);
+              }
+            } catch (_) {}
+          } else if (streamType === 0x03) {
             document.getElementById('term').textContent += new TextDecoder().decode(payload);
           }
         }
       };
+      ws.onclose = (e) => {
+        document.getElementById('status').textContent = `连接关闭 (${e.code} ${e.reason || ''})`;
+      };
     }
 
+    document.getElementById('screen').addEventListener('click', (e) => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const rect = e.target.getBoundingClientRect();
+      const x = Math.round(((e.clientX - rect.left) / rect.width) * e.target.width);
+      const y = Math.round(((e.clientY - rect.top) / rect.height) * e.target.height);
+      const payload = new TextEncoder().encode(JSON.stringify({ kind: 'MouseMove', x, y }));
+      ws.send(encodeFrame(1, 0x02, 0, payload));
+    });
+
     function sendCmd() {
-      if (!ws) return;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
       const txt = document.getElementById('cmd').value + '\n';
       ws.send(encodeFrame(2, 0x03, 0, new TextEncoder().encode(txt)));
       document.getElementById('cmd').value = '';

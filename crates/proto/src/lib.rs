@@ -1,10 +1,15 @@
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use chacha20poly1305::{
     aead::{Aead, KeyInit},
     ChaCha20Poly1305, Nonce,
 };
+use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
+use x25519_dalek::{PublicKey, StaticSecret};
 
 /// Fixed 2-byte magic header: "ZN" (ZeroNet)
 pub const FRAME_MAGIC: [u8; 2] = [0x5A, 0x4E];
@@ -22,16 +27,14 @@ pub const AOA_REQ_START: u8 = 53;
 
 #[derive(Debug, Error)]
 pub enum ProtoError {
-    #[error("incomplete frame: need at least {0} more bytes")]
-    Incomplete(usize),
-    #[error("invalid magic bytes: {0:?}")]
-    InvalidMagic([u8; 2]),
     #[error("unknown stream type: {0}")]
     UnknownStreamType(u8),
     #[error("payload exceeds max length: {0}")]
     PayloadTooLarge(usize),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
+    #[error("invalid base64 or key length")]
+    InvalidKey,
     #[error("aead crypto error")]
     Crypto,
 }
@@ -101,17 +104,46 @@ impl Frame {
         Ok(buf.freeze())
     }
 
+    /// Resyncing frame decoder:
+    /// - Skips any leading non-magic garbage bytes.
+    /// - On invalid `stream_type` or `payload_len > MAX_PAYLOAD_LEN`, consumes the 2-byte magic
+    ///   before returning `Err(...)` so callers can log and continue decoding without deadlocking.
     pub fn decode(buf: &mut BytesMut) -> Result<Option<Self>, ProtoError> {
+        // Resync to FRAME_MAGIC
+        if let Some(pos) = buf.windows(2).position(|w| w == FRAME_MAGIC) {
+            if pos > 0 {
+                buf.advance(pos);
+            }
+        } else {
+            // Keep at most 1 trailing byte in case it is the first byte of FRAME_MAGIC (0x5A)
+            if buf.len() > 1 {
+                let keep = if *buf.last().unwrap() == FRAME_MAGIC[0] { 1 } else { 0 };
+                let drop_len = buf.len() - keep;
+                buf.advance(drop_len);
+            }
+            return Ok(None);
+        }
+
         if buf.len() < FRAME_HEADER_LEN {
             return Ok(None);
         }
-        if buf[0..2] != FRAME_MAGIC {
-            return Err(ProtoError::InvalidMagic([buf[0], buf[1]]));
-        }
+
+        let stream_type_raw = buf[6];
+        let stream_type = match StreamType::try_from(stream_type_raw) {
+            Ok(st) => st,
+            Err(e) => {
+                // Consume bad magic so stream can resync on next call
+                buf.advance(2);
+                return Err(e);
+            }
+        };
+
         let payload_len = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
         if payload_len > MAX_PAYLOAD_LEN {
+            buf.advance(2);
             return Err(ProtoError::PayloadTooLarge(payload_len));
         }
+
         let total_len = FRAME_HEADER_LEN + payload_len;
         if buf.len() < total_len {
             return Ok(None);
@@ -119,7 +151,7 @@ impl Frame {
 
         buf.advance(2); // magic
         let channel_id = buf.get_u32();
-        let stream_type = StreamType::try_from(buf.get_u8())?;
+        let _ = buf.get_u8(); // stream_type (already parsed)
         let flags = buf.get_u8();
         buf.advance(4); // length
         let payload = buf.split_to(payload_len).freeze();
@@ -175,16 +207,60 @@ pub struct HttpProxyResponse {
     pub error: Option<String>,
 }
 
-/// E2EE session cipher using ChaCha20-Poly1305
+/// X25519 ephemeral keypair for E2EE session establishment
+pub struct E2eeKeypair {
+    secret: StaticSecret,
+    public: PublicKey,
+}
+
+impl E2eeKeypair {
+    pub fn generate() -> Self {
+        let secret = StaticSecret::random_from_rng(OsRng);
+        let public = PublicKey::from(&secret);
+        Self { secret, public }
+    }
+
+    pub fn public_key_b64(&self) -> String {
+        B64.encode(self.public.as_bytes())
+    }
+
+    pub fn derive_cipher(&self, peer_pubkey_b64: &str) -> Result<E2eeCipher, ProtoError> {
+        let raw = B64.decode(peer_pubkey_b64.trim()).map_err(|_| ProtoError::InvalidKey)?;
+        if raw.len() != 32 {
+            return Err(ProtoError::InvalidKey);
+        }
+        let mut peer_bytes = [0u8; 32];
+        peer_bytes.copy_from_slice(&raw);
+        let peer_pub = PublicKey::from(peer_bytes);
+        let shared = self.secret.diffie_hellman(&peer_pub);
+
+        // Domain-separated SHA-256 KDF: SHA256(shared_secret || "zeronet-e2ee-v1")
+        let mut hasher = Sha256::new();
+        hasher.update(shared.as_bytes());
+        hasher.update(b"zeronet-e2ee-v1");
+        let derived: [u8; 32] = hasher.finalize().into();
+
+        Ok(E2eeCipher::from_shared_secret(&derived))
+    }
+}
+
+/// E2EE session cipher using ChaCha20-Poly1305 with monotonic sequence nonce
 pub struct E2eeCipher {
     cipher: ChaCha20Poly1305,
+    tx_seq: AtomicU64,
 }
 
 impl E2eeCipher {
     pub fn from_shared_secret(secret: &[u8; 32]) -> Self {
         Self {
             cipher: ChaCha20Poly1305::new(secret.into()),
+            tx_seq: AtomicU64::new(1),
         }
+    }
+
+    pub fn encrypt_next(&self, plaintext: &[u8]) -> Result<Vec<u8>, ProtoError> {
+        let seq = self.tx_seq.fetch_add(1, Ordering::Relaxed);
+        self.encrypt(seq, plaintext)
     }
 
     pub fn encrypt(&self, seq: u64, plaintext: &[u8]) -> Result<Vec<u8>, ProtoError> {
@@ -214,19 +290,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrip_frame_and_e2ee() {
-        let secret = [42u8; 32];
-        let cipher = E2eeCipher::from_shared_secret(&secret);
-        let encrypted = cipher.encrypt(1, b"hello offline pc").unwrap();
+    fn x25519_e2ee_roundtrip() {
+        let pc_kp = E2eeKeypair::generate();
+        let ctrl_kp = E2eeKeypair::generate();
+        let pc_cipher = pc_kp.derive_cipher(&ctrl_kp.public_key_b64()).unwrap();
+        let ctrl_cipher = ctrl_kp.derive_cipher(&pc_kp.public_key_b64()).unwrap();
 
-        let frame = Frame::new(7, StreamType::PtyTerminal, flags::E2EE_ENCRYPTED, encrypted);
-        let encoded = frame.encode().unwrap();
+        let ct = ctrl_cipher.encrypt_next(b"secret pty command").unwrap();
+        let pt = pc_cipher.decrypt(&ct).unwrap();
+        assert_eq!(pt, b"secret pty command");
+    }
 
-        let mut buf = BytesMut::from(&encoded[..]);
+    #[test]
+    fn decode_resyncs_after_bad_stream_type() {
+        let mut buf = BytesMut::new();
+        // Bad stream type (0xFF) followed by a valid frame
+        buf.extend_from_slice(&[0x5A, 0x4E, 0, 0, 0, 1, 0xFF, 0, 0, 0, 0, 0]);
+        let good = Frame::new(5, StreamType::PtyTerminal, 0, b"ok".to_vec())
+            .encode()
+            .unwrap();
+        buf.extend_from_slice(&good);
+
+        assert!(matches!(Frame::decode(&mut buf), Err(ProtoError::UnknownStreamType(0xFF))));
         let decoded = Frame::decode(&mut buf).unwrap().unwrap();
-        assert_eq!(decoded.channel_id, 7);
-        assert_eq!(decoded.stream_type, StreamType::PtyTerminal);
-        let plain = cipher.decrypt(&decoded.payload).unwrap();
-        assert_eq!(plain, b"hello offline pc");
+        assert_eq!(decoded.channel_id, 5);
+        assert_eq!(&decoded.payload[..], b"ok");
     }
 }

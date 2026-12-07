@@ -22,6 +22,14 @@ struct Args {
     /// Launch a browser binary inside an isolated Linux network namespace (CLONE_NEWNET)
     #[arg(long)]
     launch_isolated_browser: Option<String>,
+
+    /// Hardwareless E2E/CI mode: mock USB AOA pipe connected directly to relay WS URL
+    #[arg(long)]
+    mock_usb: Option<String>,
+
+    /// Auth token used in --mock-usb mode when registering as gateway on relay
+    #[arg(long, env = "ZERONET_RELAY_TOKEN", default_value = "")]
+    auth_token: String,
 }
 
 #[tokio::main]
@@ -38,14 +46,22 @@ async fn main() -> Result<()> {
     info!(
         device_id = %args.device_id,
         stdio_bridge = args.stdio_bridge,
-        "starting pc-host (zero-IP USB AOA mode; no host TCP ports will be bound)"
+        mock_usb = args.mock_usb.is_some(),
+        "starting pc-host (zero listening host ports)"
     );
+
+    let (usb_tx, usb_rx) = if let Some(relay_url) = args.mock_usb.clone() {
+        usb_aoa::spawn_mock_usb_transport(relay_url, args.device_id.clone(), args.auth_token.clone())
+            .await?
+    } else {
+        usb_aoa::spawn_aoa_transport().await?
+    };
 
     if let Some(browser_bin) = args.launch_isolated_browser.as_deref() {
         #[cfg(target_os = "linux")]
         {
             info!(browser_bin, "launching browser inside isolated CLONE_NEWNET namespace");
-            isolated_browser::launch_linux_isolated(browser_bin)?;
+            isolated_browser::launch_linux_isolated(browser_bin, usb_tx.clone())?;
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -56,6 +72,5 @@ async fn main() -> Result<()> {
         }
     }
 
-    let (usb_tx, usb_rx) = usb_aoa::spawn_aoa_transport().await?;
     mux::run_mux_loop(args.device_id, args.stdio_bridge, usb_tx, usb_rx).await
 }

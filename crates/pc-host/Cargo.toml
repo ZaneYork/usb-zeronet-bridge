@@ -16,7 +16,9 @@ clap.workspace = true
 rusb = "0.9"
 portable-pty = "0.8"
 zstd.workspace = true
-base64 = "0.22"
+base64.workspace = true
+tokio-tungstenite = "0.23"
+futures-util = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.29", features = ["sched", "socket", "process", "fs"] }
