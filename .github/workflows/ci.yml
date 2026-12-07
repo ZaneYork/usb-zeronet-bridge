@@ -1,0 +1,93 @@
+name: Build & Verify USB-ZeroNet-Bridge
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  verify-protocol:
+    name: Verify Wire Protocol & Mux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Run protocol framing & USB chunk reassembly test
+        run: node scripts/verify_protocol.mjs
+
+  build-rust-linux:
+    name: Build Rust (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libusb development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libusb-1.0-0-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit tests (zeronet-proto)
+        run: cargo test --workspace
+      - name: Build release binaries (pc-host & relay-server)
+        run: cargo build --release --workspace
+      - name: Upload Linux binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-linux-x86_64
+          path: |
+            target/release/pc-host
+            target/release/relay-server
+
+  build-rust-windows:
+    name: Build Rust (Windows x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release --workspace
+      - name: Upload Windows binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-windows-x86_64
+          path: |
+            target/release/pc-host.exe
+            target/release/relay-server.exe
+
+  build-android-gateway:
+    name: Build Android Gateway APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Assemble Debug APK
+        working-directory: android-gateway
+        run: gradle assembleDebug --no-daemon
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-gateway-debug-apk
+          path: android-gateway/app/build/outputs/apk/debug/*.apk
+
+  check-isolated-browser:
+    name: Verify Electron Isolated Browser
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Syntax check main.js
+        working-directory: pc-isolated-browser
+        run: node --check main.js

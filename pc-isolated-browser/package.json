@@ -1,0 +1,12 @@
+{
+  "name": "pc-isolated-browser",
+  "version": "0.1.0",
+  "description": "Controlled zero-IP browser routing all HTTP/HTTPS requests over anonymous stdio pipe to pc-host USB AOA",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^31.0.0"
+  }
+}

@@ -1,0 +1,8 @@
+/target
+/pc-isolated-browser/node_modules
+/android-gateway/.gradle
+/android-gateway/build
+/android-gateway/app/build
+/android-gateway/local.properties
+.DS_Store
+*.log

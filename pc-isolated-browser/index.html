@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>ZeroNet 受控隔离浏览器</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; background: #111827; color: #f3f4f6; }
+    .bar { display: flex; gap: 8px; padding: 10px 14px; background: #1f2937; align-items: center; }
+    input { flex: 1; padding: 8px 12px; border-radius: 6px; border: 1px solid #374151; background: #111827; color: #fff; }
+    button { padding: 8px 16px; border-radius: 6px; border: none; background: #2563eb; color: #fff; cursor: pointer; }
+    .badge { font-size: 12px; padding: 4px 8px; border-radius: 999px; background: #065f46; color: #a7f3d0; }
+    .notice { padding: 32px; max-width: 720px; margin: 40px auto; background: #1f2937; border-radius: 12px; line-height: 1.7; }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <span class="badge">USB AOA 零 IP 隔离中</span>
+    <input id="url" type="url" value="https://example.com" placeholder="输入要通过 Android 代理访问的网址..." />
+    <button onclick="navigate()">访问</button>
+  </div>
+  <div class="notice">
+    <h2>受控隔离浏览器已就绪</h2>
+    <p>所有 <code>http://</code> 与 <code>https://</code> 请求均在进程内被拦截，通过匿名管道经 <strong>pc-host → USB AOA → Android</strong> 执行。离线 PC 宿主机无任何虚拟网卡、无监听端口，其他本机应用无法接入互联网。</p>
+  </div>
+  <script>
+    function navigate() {
+      const target = document.getElementById('url').value.trim();
+      if (target) window.location.href = target;
+    }
+    document.getElementById('url').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') navigate();
+    });
+  </script>
+</body>
+</html>
