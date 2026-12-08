@@ -1,5 +1,6 @@
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -7,6 +8,13 @@ use tracing::{debug, info, warn};
 use zeronet_proto::{
     flags, ControlMsg, Frame, HttpProxyRequest, HttpProxyResponse, StreamType, MAX_PAYLOAD_LEN,
 };
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 pub async fn run_bridge_loop(
     allowed_targets: HashSet<String>,
@@ -17,6 +25,7 @@ pub async fn run_bridge_loop(
     let mut forwards: HashMap<u32, mpsc::Sender<Vec<u8>>> = HashMap::new();
     let (internal_tx, mut internal_rx) = mpsc::channel::<Frame>(256);
     let (stdio_err_tx, mut stdio_err_rx) = mpsc::channel::<HttpProxyResponse>(64);
+    let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(3));
 
     let mut stdout_writer = if stdio_bridge {
         let stdin = tokio::io::stdin();
@@ -73,6 +82,12 @@ pub async fn run_bridge_loop(
 
     loop {
         tokio::select! {
+            _ = heartbeat_tick.tick() => {
+                // F-2 fix: send periodic Heartbeat so Android detects live/dead pc-bridge within 9s
+                if let Ok(hb) = serde_json::to_vec(&ControlMsg::Heartbeat { ts_ms: now_ms() }) {
+                    let _ = usb_tx.try_send(Frame::new(0, StreamType::Control, 0, hb));
+                }
+            }
             outbound = internal_rx.recv() => {
                 match outbound {
                     Some(frame) => {
@@ -174,7 +189,13 @@ pub async fn run_bridge_loop(
                                         info!(channel_id, "closed local forward channel");
                                     }
                                 }
-                                ControlMsg::Heartbeat { .. } | ControlMsg::ForwardAck { .. } => {}
+                                ControlMsg::Heartbeat { ts_ms } => {
+                                    // Echo heartbeat back immediately
+                                    if let Ok(hb) = serde_json::to_vec(&ControlMsg::Heartbeat { ts_ms }) {
+                                        let _ = usb_tx.try_send(Frame::new(0, StreamType::Control, flags::ACK, hb));
+                                    }
+                                }
+                                ControlMsg::ForwardAck { .. } => {}
                             }
                         }
                     }

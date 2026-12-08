@@ -1,7 +1,11 @@
 use anyhow::{anyhow, Context, Result};
 use bytes::BytesMut;
 use rusb::{Context as UsbContext, DeviceHandle, Direction, TransferType, UsbContext as _};
-use std::time::Duration;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -35,8 +39,8 @@ impl Drop for AoaEndpoints {
 }
 
 /// Scans USB devices for an AOA accessory without aborting the entire scan if a single device
-/// returns AccessDenied or cannot be opened (P1-3 fix).
-fn find_accessory_device(ctx: &UsbContext) -> Option<AoaEndpoints> {
+/// returns AccessDenied or cannot be opened. Rate-limits AccessDenied warnings.
+fn find_accessory_device(ctx: &UsbContext, last_access_warn: &mut Option<Instant>) -> Option<AoaEndpoints> {
     let devices = match ctx.devices() {
         Ok(d) => d,
         Err(e) => {
@@ -58,11 +62,17 @@ fn find_accessory_device(ctx: &UsbContext) -> Option<AoaEndpoints> {
         let handle = match device.open() {
             Ok(h) => h,
             Err(rusb::Error::Access) => {
-                warn!(
-                    vid = desc.vendor_id(),
-                    pid = desc.product_id(),
-                    "AccessDenied opening AOA device (handle still held by OS/another process or WinUSB re-enumerating); will retry"
-                );
+                let should_log = last_access_warn
+                    .map(|t| t.elapsed() >= Duration::from_secs(5))
+                    .unwrap_or(true);
+                if should_log {
+                    *last_access_warn = Some(Instant::now());
+                    warn!(
+                        vid = desc.vendor_id(),
+                        pid = desc.product_id(),
+                        "AccessDenied opening AOA device (on Windows WinUSB: ensure no other pc-bridge/adb holds the interface, or replug USB if previous process was force-killed)"
+                    );
+                }
                 continue;
             }
             Err(e) => {
@@ -92,6 +102,7 @@ fn find_accessory_device(ctx: &UsbContext) -> Option<AoaEndpoints> {
                     let _ = handle.detach_kernel_driver(iface_num);
                     match handle.claim_interface(iface_num) {
                         Ok(()) => {
+                            *last_access_warn = None;
                             return Some(AoaEndpoints {
                                 handle,
                                 iface: iface_num,
@@ -102,7 +113,7 @@ fn find_accessory_device(ctx: &UsbContext) -> Option<AoaEndpoints> {
                         Err(rusb::Error::Access) | Err(rusb::Error::Busy) => {
                             warn!(
                                 iface_num,
-                                "AOA interface busy/access-denied (stale handle or another process); retrying"
+                                "AOA interface busy/access-denied; retrying"
                             );
                         }
                         Err(e) => {
@@ -198,14 +209,20 @@ fn try_negotiate_aoa(ctx: &UsbContext) -> bool {
     false
 }
 
-pub async fn spawn_aoa_transport() -> Result<(mpsc::Sender<Frame>, mpsc::Receiver<Frame>)> {
+pub async fn spawn_aoa_transport(
+    shutdown: Arc<AtomicBool>,
+) -> Result<(
+    mpsc::Sender<Frame>,
+    mpsc::Receiver<Frame>,
+    std::thread::JoinHandle<()>,
+)> {
     let (out_tx, mut out_rx) = mpsc::channel::<Frame>(256);
     let (in_tx, in_rx) = mpsc::channel::<Frame>(256);
 
-    std::thread::spawn(move || {
-        loop {
-            // Re-create a fresh libusb context per reconnect cycle so Windows/WinUSB
-            // does not retain stale device handles across unplug/replug (P1-3 fix).
+    let join = std::thread::spawn(move || {
+        let mut last_access_warn: Option<Instant> = None;
+
+        while !shutdown.load(Ordering::Relaxed) {
             let ctx = match UsbContext::new() {
                 Ok(c) => c,
                 Err(e) => {
@@ -215,7 +232,7 @@ pub async fn spawn_aoa_transport() -> Result<(mpsc::Sender<Frame>, mpsc::Receive
                 }
             };
 
-            match find_accessory_device(&ctx) {
+            match find_accessory_device(&ctx, &mut last_access_warn) {
                 Some(ep) => {
                     info!(
                         iface = ep.iface,
@@ -227,6 +244,11 @@ pub async fn spawn_aoa_transport() -> Result<(mpsc::Sender<Frame>, mpsc::Receive
                     let mut tmp = vec![0u8; READ_BUF_SIZE];
 
                     'connected: loop {
+                        if shutdown.load(Ordering::Relaxed) {
+                            info!("USB thread stopping cleanly; releasing AOA interface");
+                            break 'connected;
+                        }
+
                         while let Ok(frame) = out_rx.try_recv() {
                             match frame.encode() {
                                 Ok(raw) => {
@@ -246,7 +268,7 @@ pub async fn spawn_aoa_transport() -> Result<(mpsc::Sender<Frame>, mpsc::Receive
                                     match Frame::decode(&mut read_acc) {
                                         Ok(Some(frame)) => {
                                             if in_tx.blocking_send(frame).is_err() {
-                                                return;
+                                                break 'connected;
                                             }
                                         }
                                         Ok(None) => break,
@@ -266,28 +288,31 @@ pub async fn spawn_aoa_transport() -> Result<(mpsc::Sender<Frame>, mpsc::Receive
                         }
                     }
 
-                    // Explicitly drop endpoint handle & libusb context before re-enumeration
+                    // Explicitly release interface and close WinUSB handle before exit or rescan
                     drop(ep);
                     drop(ctx);
-                    // Drain any stale queued outbound frames from the old session
                     while out_rx.try_recv().is_ok() {}
-                    std::thread::sleep(Duration::from_millis(500));
+                    if !shutdown.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
                 }
                 None => {
                     debug!("no AOA device yet, attempting negotiation");
                     let switched = try_negotiate_aoa(&ctx);
                     drop(ctx);
-                    std::thread::sleep(if switched {
-                        Duration::from_millis(600)
-                    } else {
-                        Duration::from_millis(800)
-                    });
+                    if !shutdown.load(Ordering::Relaxed) {
+                        std::thread::sleep(if switched {
+                            Duration::from_millis(600)
+                        } else {
+                            Duration::from_millis(800)
+                        });
+                    }
                 }
             }
         }
     });
 
-    Ok((out_tx, in_rx))
+    Ok((out_tx, in_rx, join))
 }
 
 /// Hardwareless CI / dev mock USB transport:

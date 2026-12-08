@@ -191,8 +191,8 @@ class UsbAoaTransport(
     }
 
     /**
-     * Never throws IOException/EIO out of the coroutine on cable unplug (P1-1 fix).
-     * Always invokes `onDisconnected` cleanly when the stream terminates.
+     * Never throws IOException/EIO out of the coroutine on cable unplug.
+     * F-1 fix: if `close()` was intentionally called (e.g. session replacement), does NOT fire `onDisconnected`.
      */
     suspend fun readLoop(
         onFrame: suspend (WireFrame) -> Unit,
@@ -200,12 +200,13 @@ class UsbAoaTransport(
     ) = withContext(Dispatchers.IO) {
         val stream = input
         if (stream == null) {
-            onDisconnected("USB input stream not open")
+            if (!closed.get()) onDisconnected("USB input stream not open")
             return@withContext
         }
         val decoder = WireFrameDecoder()
         val chunk = ByteArray(16384)
         var reason = "USB EOF"
+        var intentional = false
         try {
             while (!closed.get()) {
                 val n = stream.read(chunk)
@@ -218,20 +219,36 @@ class UsbAoaTransport(
                     onFrame(frame)
                 }
             }
+            if (closed.get()) intentional = true
         } catch (e: CancellationException) {
+            intentional = true
             throw e
         } catch (e: ClosedChannelException) {
-            reason = "USB 通道已关闭"
-            Log.w(TAG, "USB readLoop channel closed", e)
+            if (closed.get()) {
+                intentional = true
+            } else {
+                reason = "USB 通道已关闭"
+                Log.w(TAG, "USB readLoop channel closed", e)
+            }
         } catch (e: IOException) {
-            reason = "USB 已断开 (${e.message ?: "EIO"})"
-            Log.w(TAG, "USB readLoop IOException (likely cable unplug)", e)
+            if (closed.get()) {
+                intentional = true
+            } else {
+                reason = "USB 已断开 (${e.message ?: "EIO"})"
+                Log.w(TAG, "USB readLoop IOException (likely cable unplug)", e)
+            }
         } catch (e: Exception) {
-            reason = "USB 读取异常 (${e.message ?: e.javaClass.simpleName})"
-            Log.e(TAG, "USB readLoop unexpected error", e)
+            if (closed.get()) {
+                intentional = true
+            } else {
+                reason = "USB 读取异常 (${e.message ?: e.javaClass.simpleName})"
+                Log.e(TAG, "USB readLoop unexpected error", e)
+            }
         } finally {
             close()
-            onDisconnected(reason)
+            if (!intentional) {
+                onDisconnected(reason)
+            }
         }
     }
 

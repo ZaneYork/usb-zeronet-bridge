@@ -4,6 +4,10 @@ mod usb_aoa;
 use anyhow::Result;
 use clap::Parser;
 use std::collections::HashSet;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use tracing::info;
 
 #[derive(Parser, Debug)]
@@ -34,19 +38,38 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let allowed: HashSet<String> = args.allow_targets.into_iter().collect();
+    let shutdown = Arc::new(AtomicBool::new(false));
 
     info!(
         ?allowed,
         stdio_bridge = args.stdio_bridge,
         mock_usb = args.mock_usb.is_some(),
-        "starting pc-bridge (zero virtual NICs, zero listening host ports)"
+        "starting pc-bridge v2.0.2 (zero virtual NICs, zero listening host ports)"
     );
 
-    let (usb_tx, usb_rx) = if let Some(addr) = args.mock_usb {
-        usb_aoa::spawn_mock_usb_transport(addr).await?
+    let (usb_tx, usb_rx, usb_thread) = if let Some(addr) = args.mock_usb {
+        let (tx, rx) = usb_aoa::spawn_mock_usb_transport(addr).await?;
+        (tx, rx, None)
     } else {
-        usb_aoa::spawn_aoa_transport().await?
+        let (tx, rx, handle) = usb_aoa::spawn_aoa_transport(shutdown.clone()).await?;
+        (tx, rx, Some(handle))
     };
 
-    bridge::run_bridge_loop(allowed, args.stdio_bridge, usb_tx, usb_rx).await
+    tokio::select! {
+        res = bridge::run_bridge_loop(allowed, args.stdio_bridge, usb_tx, usb_rx) => {
+            shutdown.store(true, Ordering::SeqCst);
+            if let Some(h) = usb_thread {
+                let _ = h.join();
+            }
+            res
+        }
+        _ = tokio::signal::ctrl_c() => {
+            info!("received Ctrl+C; releasing USB AOA interface cleanly before exit");
+            shutdown.store(true, Ordering::SeqCst);
+            if let Some(h) = usb_thread {
+                let _ = h.join();
+            }
+            Ok(())
+        }
+    }
 }

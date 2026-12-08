@@ -36,7 +36,7 @@ class MainActivity : AppCompatActivity() {
                 actionUsbPerm -> {
                     val acc = extractAccessory(intent)
                     if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) && acc != null) {
-                        startBridge(acc)
+                        startBridge(acc, forceRestart = false)
                     } else {
                         statusText.text = "USB 配件授权被拒绝，请重新点击检测并在弹窗中允许。"
                     }
@@ -90,25 +90,23 @@ class MainActivity : AppCompatActivity() {
         }
         ContextCompat.registerReceiver(this, eventReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
 
+        // F-1 fix: do NOT call checkAndAttachAccessory() here — onResume() runs immediately after onCreate()
         refreshTailscaleInfo()
-        checkAndAttachAccessory(intent, forceRestart = false)
     }
 
-    /** P0-1 fix: handle USB_ACCESSORY_ATTACHED when MainActivity is already in the back stack */
+    /** F-1 fix: update intent and let the immediately-following onResume() perform a single attach */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        refreshTailscaleInfo()
-        checkAndAttachAccessory(intent, forceRestart = true)
     }
 
-    /** P0-1 fix: idempotent check when returning to foreground */
+    /** Single unified attach entrypoint for cold start, hot attach (onNewIntent), and foreground resume */
     override fun onResume() {
         super.onResume()
         refreshTailscaleInfo()
         if (BridgeService.isRunning) {
             statusText.text = BridgeService.lastStatus
-        } else {
+        } else if (!BridgeService.isStarting) {
             checkAndAttachAccessory(intent, forceRestart = false)
         }
     }
@@ -150,12 +148,12 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
-        if (BridgeService.isRunning && !forceRestart) {
+        if ((BridgeService.isRunning || BridgeService.isStarting) && !forceRestart) {
             statusText.text = BridgeService.lastStatus
             return
         }
         if (usbManager.hasPermission(accessory)) {
-            startBridge(accessory)
+            startBridge(accessory, forceRestart)
         } else {
             val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
             val pi = PendingIntent.getBroadcast(this, 0, Intent(actionUsbPerm), flags)
@@ -163,10 +161,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun startBridge(accessory: UsbAccessory) {
+    private fun startBridge(accessory: UsbAccessory, forceRestart: Boolean) {
+        BridgeService.isStarting = true
         statusText.text = "已授权 USB AOA，正在启动 Tailscale 分流网桥..."
         val svc = Intent(this, BridgeService::class.java).apply {
             putExtra(UsbManager.EXTRA_ACCESSORY, accessory)
+            putExtra(BridgeService.EXTRA_FORCE_RESTART, forceRestart)
         }
         startForegroundService(svc)
     }
