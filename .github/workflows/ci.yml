@@ -170,10 +170,22 @@ jobs:
           cp dist/desktop-windows-x64/ZeroNet-Desktop-Portable-Windows-x64.exe release-assets/
           cp dist/aoa-driver-package/ZeroNet-AOA-WinUSB-Driver.zip release-assets/
           cp dist/aoa-driver-package/ZeroNet-AOA-WinUSB-Driver.zip.sha256 release-assets/
+      - name: Clear previous latest-ci assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view latest-ci >/dev/null 2>&1; then
+            gh release view latest-ci --json assets --jq '.assets[].name' | while read -r asset; do
+              if [ -n "$asset" ]; then
+                echo "removing stale asset: $asset"
+                gh release delete-asset latest-ci "$asset" --yes || true
+              fi
+            done
+          fi
       - name: Publish GitHub Release (latest-ci)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-ci
-          name: "Latest CI Build v2.2.0 (ZeroNet Desktop + Native-TLS Tunnel + Driver + APK)"
+          name: "Latest CI Build v2.2.1 (Popup-Free Edge/Chrome + ZeroNet Desktop + Driver + APK)"
           make_latest: true
           files: release-assets/*

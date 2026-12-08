@@ -1,5 +1,5 @@
 const { app, BrowserWindow, Tray, Menu, nativeImage, session, ipcMain, dialog, shell } = require('electron');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -24,12 +24,17 @@ let bridgeStatus = { state: 'starting', message: '正在启动 USB AOA 守护进
 const recentLogs = [];
 const MAX_LOG_LINES = 120;
 const BROWSER_PARTITION = 'persist:zeronet';
+const PROFILE_DIR_NAME = 'controlled-browser-profile';
 const startHidden = process.argv.includes('--hidden');
 
-// Per-launch random 256-bit proxy credentials (blocks other PC apps from using the ephemeral loopback proxy)
+// Per-launch random 256-bit proxy credentials (used by Electron's built-in browser)
 const PROXY_USER = 'zn_' + crypto.randomBytes(8).toString('hex');
 const PROXY_PASS = crypto.randomBytes(24).toString('hex');
 const EXPECTED_AUTH_HEADER = 'Basic ' + Buffer.from(`${PROXY_USER}:${PROXY_PASS}`).toString('base64');
+
+// Authorized system browser process tree tracking (for popup-free controlled Edge/Chrome)
+const authorizedBrowserRootPids = new Set();
+const verifiedNetworkPids = new Set();
 
 // Outbound raw-TCP tunnel multiplexing over anonymous stdin/stdout pipe to pc-bridge
 let nextOutboundChannelId = 2000;
@@ -74,30 +79,80 @@ function findSystemBrowser() {
   return null;
 }
 
-function ensureProxyAuthExtensionDir() {
-  const extDir = path.join(app.getPath('userData'), 'zeronet-proxy-auth-ext');
-  fs.mkdirSync(extDir, { recursive: true });
-  const manifest = {
-    manifest_version: 3,
-    name: 'ZeroNet USB Tunnel Auth',
-    version: '1.0',
-    permissions: ['webRequest', 'webRequestAuthProvider'],
-    host_permissions: ['<all_urls>'],
-    background: { service_worker: 'bg.js' }
-  };
-  const bgJs = `chrome.webRequest.onAuthRequired.addListener(
-  (details) => {
-    if (details.isProxy && details.challenger && details.challenger.host === '127.0.0.1') {
-      return { authCredentials: { username: ${JSON.stringify(PROXY_USER)}, password: ${JSON.stringify(PROXY_PASS)} } };
+/**
+ * Verifies that a loopback connection without Proxy-Authorization belongs to the
+ * controlled Edge/Chrome process tree we spawned (never exposing the tunnel to other PC apps).
+ */
+function verifySystemBrowserPeer(remotePort) {
+  return new Promise((resolve) => {
+    if (authorizedBrowserRootPids.size === 0 || !remotePort) {
+      return resolve(false);
     }
-    return {};
-  },
-  { urls: ['<all_urls>'] },
-  ['blocking']
-);`;
-  fs.writeFileSync(path.join(extDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
-  fs.writeFileSync(path.join(extDir, 'bg.js'), bgJs);
-  return extDir;
+
+    if (process.platform === 'win32') {
+      const psScript = [
+        `$c = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort ${Number(remotePort)} -State Established -ErrorAction SilentlyContinue | Select-Object -First 1;`,
+        `if (-not $c) { exit 0 };`,
+        `$p = Get-CimInstance Win32_Process -Filter "ProcessId=$($c.OwningProcess)" -ErrorAction SilentlyContinue;`,
+        `if ($p) { Write-Output "$($p.ProcessId)|$($p.ParentProcessId)|$($p.Name)|$($p.CommandLine)" }`
+      ].join(' ');
+      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], { timeout: 2500 }, (err, stdout) => {
+        if (err || !stdout) return resolve(false);
+        const line = stdout.trim();
+        const parts = line.split('|');
+        const pid = Number(parts[0]);
+        const ppid = Number(parts[1]);
+        const cmdline = parts.slice(3).join('|');
+        if (!pid) return resolve(false);
+
+        const ok =
+          verifiedNetworkPids.has(pid) ||
+          authorizedBrowserRootPids.has(pid) ||
+          authorizedBrowserRootPids.has(ppid) ||
+          cmdline.includes(PROFILE_DIR_NAME);
+
+        if (ok) {
+          verifiedNetworkPids.add(pid);
+          resolve(true);
+        } else {
+          appendLog(`Blocked unauthorized local process pid=${pid} (${parts[2] || 'unknown'}) from using USB tunnel`);
+          resolve(false);
+        }
+      });
+    } else if (process.platform === 'linux') {
+      execFile('ss', ['-tnp', `sport = :${Number(remotePort)}`], { timeout: 1500 }, (err, stdout) => {
+        if (err || !stdout) return resolve(false);
+        const m = stdout.match(/pid=(\d+)/);
+        if (!m) return resolve(false);
+        const pid = Number(m[1]);
+        if (verifiedNetworkPids.has(pid) || authorizedBrowserRootPids.has(pid)) {
+          return resolve(true);
+        }
+        try {
+          const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+          const ppidMatch = status.match(/PPid:\s+(\d+)/);
+          const ppid = ppidMatch ? Number(ppidMatch[1]) : 0;
+          const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+          if (authorizedBrowserRootPids.has(ppid) || cmdline.includes(PROFILE_DIR_NAME)) {
+            verifiedNetworkPids.add(pid);
+            return resolve(true);
+          }
+        } catch (_) {}
+        resolve(false);
+      });
+    } else {
+      resolve(false);
+    }
+  });
+}
+
+async function authorizeProxyRequest(req, socket) {
+  // Fast path: Electron built-in browser presents per-launch 256-bit Proxy-Authorization
+  if (req.headers['proxy-authorization'] === EXPECTED_AUTH_HEADER) {
+    return true;
+  }
+  // Controlled Edge/Chrome path: OS-level peer PID verification (zero login popups, zero extensions)
+  return verifySystemBrowserPeer(socket.remotePort);
 }
 
 function launchControlledSystemBrowser(startUrl) {
@@ -113,15 +168,13 @@ function launchControlledSystemBrowser(startUrl) {
   if (!localProxyPort) {
     return { ok: false, error: 'proxy_not_ready' };
   }
-  const profileDir = path.join(app.getPath('userData'), 'controlled-browser-profile');
-  const extDir = ensureProxyAuthExtensionDir();
+  const profileDir = path.join(app.getPath('userData'), PROFILE_DIR_NAME);
   fs.mkdirSync(profileDir, { recursive: true });
 
+  // Clean Chrome/Edge flags: NO --load-extension (blocked on stable Edge), NO --host-resolver-rules (triggers yellow warning bar)
   const args = [
     `--user-data-dir=${profileDir}`,
     `--proxy-server=http://127.0.0.1:${localProxyPort}`,
-    '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1',
-    `--load-extension=${extDir}`,
     '--no-first-run',
     '--no-default-browser-check'
   ];
@@ -129,8 +182,16 @@ function launchControlledSystemBrowser(startUrl) {
     args.push(startUrl);
   }
   appendLog(`Launching controlled ${found.name} via USB AOA native-TLS tunnel (port ${localProxyPort})`);
-  const child = spawn(found.bin, args, { detached: true, stdio: 'ignore' });
-  child.unref();
+  const child = spawn(found.bin, args, { stdio: 'ignore' });
+  if (child.pid) {
+    authorizedBrowserRootPids.add(child.pid);
+    child.once('exit', () => {
+      authorizedBrowserRootPids.delete(child.pid);
+      if (authorizedBrowserRootPids.size === 0) {
+        verifiedNetworkPids.clear();
+      }
+    });
+  }
   return { ok: true, name: found.name };
 }
 
@@ -425,15 +486,18 @@ function pipeSocketToChannel(clientSocket, chId, initialHead) {
 }
 
 /**
- * Ephemeral 127.0.0.1 HTTP CONNECT proxy enforcing per-launch 256-bit Proxy-Authorization.
- * Preserves native Chromium BoringSSL TLS (JA3/JA4), HTTP/2, WebSockets, and Cookies.
+ * Ephemeral 127.0.0.1 HTTP CONNECT proxy enforcing either:
+ *   1) Per-launch 256-bit Proxy-Authorization (Electron built-in browser), OR
+ *   2) OS-level Peer-PID verification matching our spawned controlled Edge/Chrome process tree.
+ * Other PC applications receive 403 Forbidden.
  */
 function startLocalConnectProxy() {
   return new Promise((resolve, reject) => {
-    const server = http.createServer((req, res) => {
-      if (req.headers['proxy-authorization'] !== EXPECTED_AUTH_HEADER) {
-        res.writeHead(407, { 'Proxy-Authenticate': 'Basic realm="ZeroNet"' });
-        res.end('Proxy Authentication Required');
+    const server = http.createServer(async (req, res) => {
+      const allowed = await authorizeProxyRequest(req, req.socket);
+      if (!allowed) {
+        res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('Forbidden: ZeroNet USB tunnel is restricted to controlled browser only.');
         return;
       }
       let targetUrl;
@@ -471,9 +535,10 @@ function startLocalConnectProxy() {
       });
     });
 
-    server.on('connect', (req, clientSocket, head) => {
-      if (req.headers['proxy-authorization'] !== EXPECTED_AUTH_HEADER) {
-        clientSocket.write('HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="ZeroNet"\r\n\r\n');
+    server.on('connect', async (req, clientSocket, head) => {
+      const allowed = await authorizeProxyRequest(req, clientSocket);
+      if (!allowed) {
+        clientSocket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         clientSocket.end();
         return;
       }
@@ -494,7 +559,7 @@ function startLocalConnectProxy() {
     server.listen(0, '127.0.0.1', () => {
       localProxyServer = server;
       localProxyPort = server.address().port;
-      appendLog(`Authenticated ephemeral CONNECT proxy listening on 127.0.0.1:${localProxyPort}`);
+      appendLog(`Isolated ephemeral CONNECT proxy listening on 127.0.0.1:${localProxyPort}`);
       resolve(localProxyPort);
     });
   });
@@ -541,7 +606,6 @@ app.on('second-instance', () => {
   showBrowserWindow();
 });
 
-// Automatically authenticate Electron's built-in browser against our ephemeral 256-bit proxy
 app.on('login', (event, _webContents, _details, authInfo, callback) => {
   if (authInfo.isProxy && authInfo.host === '127.0.0.1') {
     event.preventDefault();
