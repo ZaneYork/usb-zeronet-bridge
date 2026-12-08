@@ -351,12 +351,23 @@ async function main() {
     for (let i = 0; i < 50 && !ptyOutput.includes(secretMarker); i++) await sleep(100);
     assert.ok(ptyOutput.includes(secretMarker), `PTY must echo secret marker; got: ${ptyOutput}`);
 
+    // A terminal echoes the typed line *and* prints the command output, so the marker can
+    // arrive twice (ConPTY/PowerShell reliably does). Wait for the PTY to go quiet before
+    // taking the replay baseline, otherwise the second, still-in-flight echo is counted as
+    // output of the replayed frame and the gate fails for the wrong reason.
+    for (let prev = -1, stable = 0; stable < 3;) {
+      await sleep(150);
+      if (ptyOutput.length === prev) stable += 1;
+      else { prev = ptyOutput.length; stable = 0; }
+    }
+
     // Replay the exact same encrypted frame -> pc-host anti-replay window must reject it
     const lenBeforeReplay = ptyOutput.length;
     ctrl.sendBinary(frameBuf);
-    await sleep(400);
+    await sleep(600);
     const replayedChunk = ptyOutput.slice(lenBeforeReplay);
     assert.ok(!replayedChunk.includes(secretMarker), 'replayed PTY frame must be rejected by rx_seq window');
+    assert.equal(replayedChunk.length, 0, `replayed PTY frame must produce no PTY output; got: ${JSON.stringify(replayedChunk.slice(0, 200))}`);
     console.log('PASS [T3.4 Anti-Replay]: Replayed encrypted PTY frame rejected.');
 
     ctrl.sendBinary(encodeFrame(0, 0x01, 0x04, Buffer.from(JSON.stringify({
