@@ -1,0 +1,18 @@
+feat(v0.2.1): directional E2EE keys + anti-replay, Ed25519 pinned-controller auth, Win32 GDI capture + SendInput, Windows zero-port gate
+
+Delivery from Gemini Neon (v0.2.1), unpacked over the working tree:
+- proto: direction-separated ChaCha20-Poly1305 keys (zeronet-e2ee-v2-c2h / -h2c),
+  4-byte nonce prefixes, 64-frame ReplayWindow on receive, Ed25519 identity
+  keys + sign_hello / sign_hello_ack / verify_pinned_hello
+- pc-host/mux: fail-closed when --pinned-controller-pubkey is unset, verifies
+  the controller signature before accepting any channel, rejects replayed frames
+- remote_desktop: real Win32 GDI capture (BitBlt + GetDIBits) and SendInput
+  injection; synthetic pattern only behind --allow-synthetic-screen and labelled
+  source="synthetic-test-pattern"
+- ci: Windows E2E job with netstat zero-port assertion, Windows unit tests
+- removed controller-web/index.html (not E2EE-compatible); the protocol
+  reference controller now lives in scripts/e2e_gate.mjs
+
+Local acceptance (this machine): node scripts/verify_protocol.mjs PASS
+(shared testvectors/wire_frames.json: encode, chunked decode, resync,
+invalid recovery). Rust/Android gates run on CI.

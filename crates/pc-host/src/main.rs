@@ -5,7 +5,9 @@ mod remote_desktop;
 mod usb_aoa;
 
 use anyhow::Result;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use clap::Parser;
+use std::io::Read;
 use tracing::{info, warn};
 
 #[derive(Parser, Debug)]
@@ -30,10 +32,34 @@ struct Args {
     /// Auth token used in --mock-usb mode when registering as gateway on relay
     #[arg(long, env = "ZERONET_RELAY_TOKEN", default_value = "")]
     auth_token: String,
+
+    /// Pinned Ed25519 controller public key (Base64, 32 bytes) to prevent relay MITM
+    #[arg(long, env = "ZERONET_PINNED_CONTROLLER_PUBKEY")]
+    pinned_controller_pubkey: Option<String>,
+
+    /// Explicitly allow synthetic test-pattern screen frames in headless/CI environments
+    #[arg(long)]
+    allow_synthetic_screen: bool,
+
+    /// Utility mode for cross-platform CI: read Base64 zstd from stdin, output JSON stats
+    #[arg(long)]
+    verify_zstd: bool,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let args = Args::parse();
+
+    if args.verify_zstd {
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input)?;
+        let compressed = B64.decode(input.trim())?;
+        let raw = zstd::bulk::decompress(&compressed, 32 * 1024 * 1024)?;
+        let non_zero = raw.iter().filter(|&&b| b != 0).count();
+        println!("{{\"bytes\":{},\"non_zero\":{}}}", raw.len(), non_zero);
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -42,11 +68,12 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let args = Args::parse();
     info!(
         device_id = %args.device_id,
         stdio_bridge = args.stdio_bridge,
         mock_usb = args.mock_usb.is_some(),
+        pinned_controller = args.pinned_controller_pubkey.is_some(),
+        allow_synthetic_screen = args.allow_synthetic_screen,
         "starting pc-host (zero listening host ports)"
     );
 
@@ -72,5 +99,13 @@ async fn main() -> Result<()> {
         }
     }
 
-    mux::run_mux_loop(args.device_id, args.stdio_bridge, usb_tx, usb_rx).await
+    mux::run_mux_loop(
+        args.device_id,
+        args.stdio_bridge,
+        args.pinned_controller_pubkey,
+        args.allow_synthetic_screen,
+        usb_tx,
+        usb_rx,
+    )
+    .await
 }

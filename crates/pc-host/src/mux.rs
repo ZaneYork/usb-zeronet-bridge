@@ -7,25 +7,32 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use zeronet_proto::{
-    flags, ControlMsg, DesktopEvent, E2eeCipher, E2eeKeypair, Frame, HttpProxyRequest,
-    HttpProxyResponse, StreamType, MAX_PAYLOAD_LEN,
+    flags, verify_pinned_hello, ControlMsg, DesktopEvent, E2eeCipher, E2eeKeypair, E2eeRole,
+    Frame, HttpProxyRequest, HttpProxyResponse, IdentityKeypair, StreamType, MAX_PAYLOAD_LEN,
 };
 
 pub async fn run_mux_loop(
     device_id: String,
     stdio_bridge: bool,
+    pinned_controller_pubkey: Option<String>,
+    allow_synthetic_screen: bool,
     usb_tx: mpsc::Sender<Frame>,
     mut usb_rx: mpsc::Receiver<Frame>,
 ) -> Result<()> {
+    let host_identity = IdentityKeypair::generate();
     let keypair = E2eeKeypair::generate();
     let mut active_cipher: Option<Arc<E2eeCipher>> = None;
     let mut pty_sessions: HashMap<u32, pty::PtySession> = HashMap::new();
     let mut desktop_tasks: HashMap<u32, JoinHandle<()>> = HashMap::new();
 
+    info!(
+        host_identity_pubkey_b64 = %host_identity.public_key_b64(),
+        "host Ed25519 identity ready"
+    );
+
     let (internal_tx, mut internal_rx) = mpsc::channel::<Frame>(256);
     let (stdio_err_tx, mut stdio_err_rx) = mpsc::channel::<HttpProxyResponse>(64);
 
-    // Optional anonymous stdin/stdout bridge for the controlled Electron browser
     let mut stdout_writer = if stdio_bridge {
         let stdin = tokio::io::stdin();
         let tx_clone = internal_tx.clone();
@@ -79,15 +86,6 @@ pub async fn run_mux_loop(
         None
     };
 
-    // Announce device presence + real X25519 public key on Control channel 0
-    let hello = serde_json::to_vec(&ControlMsg::Hello {
-        device_id: device_id.clone(),
-        pubkey_b64: keypair.public_key_b64(),
-    })?;
-    let _ = usb_tx
-        .send(Frame::new(0, StreamType::Control, flags::SYN, hello))
-        .await;
-
     loop {
         tokio::select! {
             outbound = internal_rx.recv() => {
@@ -119,37 +117,71 @@ pub async fn run_mux_loop(
                         if let Ok(msg) = serde_json::from_slice::<ControlMsg>(&frame.payload) {
                             debug!(?msg, "received control message");
                             match msg {
-                                ControlMsg::Hello { .. } => {
-                                    // Controller initiated handshake; reply with HelloAck + our real X25519 pubkey
-                                    if let ControlMsg::Hello { pubkey_b64, .. } = msg {
-                                        match keypair.derive_cipher(&pubkey_b64) {
-                                            Ok(cipher) => {
-                                                active_cipher = Some(Arc::new(cipher));
-                                                info!("E2EE X25519 session established (controller-initiated)");
-                                                let ack = serde_json::to_vec(&ControlMsg::HelloAck {
-                                                    accepted: true,
-                                                    pubkey_b64: keypair.public_key_b64(),
-                                                })?;
-                                                let _ = usb_tx.send(Frame::new(0, StreamType::Control, flags::ACK, ack)).await;
-                                            }
-                                            Err(e) => {
-                                                warn!(?e, "invalid controller X25519 pubkey");
-                                            }
-                                        }
+                                ControlMsg::Hello {
+                                    device_id: peer_dev,
+                                    pubkey_b64,
+                                    identity_pubkey_b64,
+                                    sig_b64,
+                                } => {
+                                    let Some(ref pinned) = pinned_controller_pubkey else {
+                                        warn!("rejected controller Hello: --pinned-controller-pubkey not configured (fail-closed)");
+                                        let reject = serde_json::to_vec(&ControlMsg::HelloAck {
+                                            accepted: false,
+                                            pubkey_b64: String::new(),
+                                            identity_pubkey_b64: host_identity.public_key_b64(),
+                                            sig_b64: String::new(),
+                                        })?;
+                                        let _ = usb_tx.send(Frame::new(0, StreamType::Control, flags::ACK, reject)).await;
+                                        continue;
+                                    };
+
+                                    if peer_dev != device_id
+                                        || verify_pinned_hello(
+                                            pinned,
+                                            &identity_pubkey_b64,
+                                            &peer_dev,
+                                            &pubkey_b64,
+                                            &sig_b64,
+                                        )
+                                        .is_err()
+                                    {
+                                        warn!(peer_dev, "rejected unauthenticated or MITM-tampered controller Hello");
+                                        let reject = serde_json::to_vec(&ControlMsg::HelloAck {
+                                            accepted: false,
+                                            pubkey_b64: String::new(),
+                                            identity_pubkey_b64: host_identity.public_key_b64(),
+                                            sig_b64: String::new(),
+                                        })?;
+                                        let _ = usb_tx.send(Frame::new(0, StreamType::Control, flags::ACK, reject)).await;
+                                        continue;
                                     }
-                                }
-                                ControlMsg::HelloAck { accepted: true, pubkey_b64 } => {
-                                    match keypair.derive_cipher(&pubkey_b64) {
+
+                                    match keypair.derive_cipher(&pubkey_b64, E2eeRole::Host) {
                                         Ok(cipher) => {
                                             active_cipher = Some(Arc::new(cipher));
-                                            info!("E2EE X25519 session established (host-initiated)");
+                                            let host_x25519_pub = keypair.public_key_b64();
+                                            let ack_sig = host_identity.sign_hello_ack(
+                                                &device_id,
+                                                &host_x25519_pub,
+                                                &pubkey_b64,
+                                            );
+                                            info!("authenticated directional E2EE session established");
+                                            let ack = serde_json::to_vec(&ControlMsg::HelloAck {
+                                                accepted: true,
+                                                pubkey_b64: host_x25519_pub,
+                                                identity_pubkey_b64: host_identity.public_key_b64(),
+                                                sig_b64: ack_sig,
+                                            })?;
+                                            let _ = usb_tx.send(Frame::new(0, StreamType::Control, flags::ACK, ack)).await;
                                         }
-                                        Err(e) => warn!(?e, "invalid HelloAck X25519 pubkey"),
+                                        Err(e) => {
+                                            warn!(?e, "invalid controller X25519 pubkey");
+                                        }
                                     }
                                 }
                                 ControlMsg::OpenChannel { channel_id, stream_type: StreamType::PtyTerminal, .. } => {
                                     let Some(ref cipher) = active_cipher else {
-                                        warn!(channel_id, "rejected PTY OpenChannel before E2EE handshake");
+                                        warn!(channel_id, "rejected PTY OpenChannel before authenticated E2EE handshake");
                                         continue;
                                     };
                                     info!(channel_id, "spawning E2EE PTY session");
@@ -159,7 +191,7 @@ pub async fn run_mux_loop(
                                 }
                                 ControlMsg::OpenChannel { channel_id, stream_type: StreamType::RemoteDesktop, .. } => {
                                     let Some(ref cipher) = active_cipher else {
-                                        warn!(channel_id, "rejected RemoteDesktop OpenChannel before E2EE handshake");
+                                        warn!(channel_id, "rejected RemoteDesktop OpenChannel before authenticated E2EE handshake");
                                         continue;
                                     };
                                     info!(channel_id, "starting E2EE RemoteDesktop 1fps stream");
@@ -167,6 +199,7 @@ pub async fn run_mux_loop(
                                         channel_id,
                                         internal_tx.clone(),
                                         cipher.clone(),
+                                        allow_synthetic_screen,
                                     );
                                     desktop_tasks.insert(channel_id, handle);
                                 }
@@ -198,12 +231,15 @@ pub async fn run_mux_loop(
                             warn!("rejected plaintext PTY frame");
                             continue;
                         }
-                        if let Ok(plain) = cipher.decrypt(&frame.payload) {
-                            if let Some(sess) = pty_sessions.get(&frame.channel_id) {
-                                let _ = sess.input_tx.send(plain).await;
+                        match cipher.decrypt(&frame.payload) {
+                            Ok(plain) => {
+                                if let Some(sess) = pty_sessions.get(&frame.channel_id) {
+                                    let _ = sess.input_tx.send(plain).await;
+                                }
                             }
-                        } else {
-                            warn!(channel_id = frame.channel_id, "PTY AEAD decrypt failed");
+                            Err(e) => {
+                                warn!(channel_id = frame.channel_id, ?e, "PTY decrypt/anti-replay rejected frame");
+                            }
                         }
                     }
                     StreamType::RemoteDesktop => {
@@ -215,9 +251,14 @@ pub async fn run_mux_loop(
                             warn!("rejected plaintext RemoteDesktop frame");
                             continue;
                         }
-                        if let Ok(plain) = cipher.decrypt(&frame.payload) {
-                            if let Ok(ev) = serde_json::from_slice::<DesktopEvent>(&plain) {
-                                remote_desktop::handle_input_event(&ev);
+                        match cipher.decrypt(&frame.payload) {
+                            Ok(plain) => {
+                                if let Ok(ev) = serde_json::from_slice::<DesktopEvent>(&plain) {
+                                    remote_desktop::handle_input_event(&ev);
+                                }
+                            }
+                            Err(e) => {
+                                warn!(channel_id = frame.channel_id, ?e, "RemoteDesktop decrypt/anti-replay rejected frame");
                             }
                         }
                     }
@@ -239,7 +280,6 @@ pub async fn run_mux_loop(
         }
     }
 
-    // Explicit cleanup on exit (zero leaked PTY shells or desktop tasks)
     for (_, sess) in pty_sessions.drain() {
         sess.kill();
     }

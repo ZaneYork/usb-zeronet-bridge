@@ -1,20 +1,24 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { encodeFrame, decodeFrames } from './verify_protocol.mjs';
 
-const RELAY_BIN = process.env.RELAY_BIN || './target/release/relay-server';
-const PC_HOST_BIN = process.env.PC_HOST_BIN || './target/release/pc-host';
+const isWin = process.platform === 'win32';
+const RELAY_BIN = process.env.RELAY_BIN || (isWin ? './target/release/relay-server.exe' : './target/release/relay-server');
+const PC_HOST_BIN = process.env.PC_HOST_BIN || (isWin ? './target/release/pc-host.exe' : './target/release/pc-host');
 const PORT = 18443;
 const TOKEN = 'ci-super-secret-token-2026';
 const DEVICE_ID = 'e2e-offline-pc';
 const WIRE_TAP = path.join(os.tmpdir(), `zeronet-wiretap-${Date.now()}.bin`);
 
-// Minimal RFC 6455 WebSocket client using Node stdlib (zero external npm deps required in CI)
-import net from 'node:net';
+const NONCE_PREFIX_C2H = Buffer.from([0x43, 0x32, 0x48, 0x00]); // "C2H\0"
+const NONCE_PREFIX_H2C = Buffer.from([0x48, 0x32, 0x43, 0x00]); // "H2C\0"
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 
 class MiniWsClient {
   constructor(host, port) {
@@ -106,15 +110,36 @@ class MiniWsClient {
   close() { this.sock.destroy(); }
 }
 
-// X25519 + SHA256("zeronet-e2ee-v1") + ChaCha20-Poly1305 matching zeronet-proto
-const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
+function generateEd25519Identity() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const spki = publicKey.export({ type: 'spki', format: 'der' });
+  const rawPub = spki.subarray(spki.length - 32);
+  return {
+    pubkeyB64: rawPub.toString('base64'),
+    sign(msgStr) {
+      return crypto.sign(null, Buffer.from(msgStr, 'utf8'), privateKey).toString('base64');
+    }
+  };
+}
+
+function verifyEd25519(rawPubB64, msgStr, sigB64) {
+  const pubRaw = Buffer.from(rawPubB64, 'base64');
+  assert.equal(pubRaw.length, 32, 'Ed25519 pubkey must be 32 bytes');
+  const pubKey = crypto.createPublicKey({
+    key: Buffer.concat([ED25519_SPKI_PREFIX, pubRaw]),
+    format: 'der',
+    type: 'spki'
+  });
+  return crypto.verify(null, Buffer.from(msgStr, 'utf8'), pubKey, Buffer.from(sigB64, 'base64'));
+}
 
 function createControllerE2ee() {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('x25519');
   const spki = publicKey.export({ type: 'spki', format: 'der' });
   const rawPub = spki.subarray(spki.length - 32);
-  let seq = 1n;
-  let key = null;
+  let txSeq = 1n;
+  let keyC2H = null;
+  let keyH2C = null;
 
   return {
     pubkeyB64: rawPub.toString('base64'),
@@ -127,33 +152,67 @@ function createControllerE2ee() {
         type: 'spki'
       });
       const shared = crypto.diffieHellman({ privateKey, publicKey: peerKey });
-      key = crypto.createHash('sha256').update(shared).update('zeronet-e2ee-v1').digest();
+      keyC2H = crypto.createHash('sha256').update(shared).update('zeronet-e2ee-v2-c2h').digest();
+      keyH2C = crypto.createHash('sha256').update(shared).update('zeronet-e2ee-v2-h2c').digest();
+      assert.notDeepEqual(keyC2H, keyH2C, 'directional keys MUST differ');
     },
     encryptNext(plaintextBuf) {
-      const s = seq++;
+      const s = txSeq++;
       const seqBuf = Buffer.alloc(8);
       seqBuf.writeBigUInt64BE(s, 0);
-      const nonce = Buffer.concat([Buffer.alloc(4), seqBuf]);
-      const cipher = crypto.createCipheriv('chacha20-poly1305', key, nonce, { authTagLength: 16 });
+      const nonce = Buffer.concat([NONCE_PREFIX_C2H, seqBuf]);
+      const cipher = crypto.createCipheriv('chacha20-poly1305', keyC2H, nonce, { authTagLength: 16 });
       const ct = Buffer.concat([cipher.update(plaintextBuf), cipher.final()]);
       const tag = cipher.getAuthTag();
       return Buffer.concat([seqBuf, ct, tag]);
     },
     decrypt(data) {
       const seqBuf = data.subarray(0, 8);
-      const nonce = Buffer.concat([Buffer.alloc(4), seqBuf]);
+      const nonce = Buffer.concat([NONCE_PREFIX_H2C, seqBuf]);
       const tag = data.subarray(data.length - 16);
       const ct = data.subarray(8, data.length - 16);
-      const decipher = crypto.createDecipheriv('chacha20-poly1305', key, nonce, { authTagLength: 16 });
+      const decipher = crypto.createDecipheriv('chacha20-poly1305', keyH2C, nonce, { authTagLength: 16 });
       decipher.setAuthTag(tag);
       return Buffer.concat([decipher.update(ct), decipher.final()]);
     }
   };
 }
 
+function assertZeroListeningPorts(pid) {
+  if (process.platform === 'linux') {
+    const ssOut = execFileSync('ss', ['-tulnp'], { encoding: 'utf8' });
+    assert.ok(
+      !ssOut.includes(`pid=${pid},`),
+      `pc-host (pid=${pid}) must NOT bind any listening TCP/UDP port!\n${ssOut}`
+    );
+    console.log(`PASS [T2 Zero-Port Linux]: pc-host (pid=${pid}) has ZERO listening host sockets.`);
+  } else if (process.platform === 'win32') {
+    const netstatOut = execFileSync('netstat', ['-ano'], { encoding: 'utf8' });
+    const listeningForPid = netstatOut
+      .split(/\r?\n/)
+      .filter((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return false;
+        const parts = trimmed.split(/\s+/);
+        const lastPid = parts[parts.length - 1];
+        if (lastPid !== String(pid)) return false;
+        return trimmed.includes('LISTENING') || trimmed.startsWith('UDP');
+      });
+    assert.equal(
+      listeningForPid.length,
+      0,
+      `pc-host.exe (pid=${pid}) must NOT bind any listening TCP/UDP port!\n${listeningForPid.join('\n')}`
+    );
+    console.log(`PASS [T2 Zero-Port Windows]: pc-host.exe (pid=${pid}) has ZERO listening host sockets.`);
+  }
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function main() {
+  const ctrlIdentity = generateEd25519Identity();
+  const attackerIdentity = generateEd25519Identity();
+
   const relay = spawn(RELAY_BIN, ['--listen', `127.0.0.1:${PORT}`, '--auth-token', TOKEN, '--wire-tap-file', WIRE_TAP], {
     stdio: 'inherit'
   });
@@ -163,6 +222,8 @@ async function main() {
     '--device-id', DEVICE_ID,
     '--mock-usb', `ws://127.0.0.1:${PORT}`,
     '--auth-token', TOKEN,
+    '--pinned-controller-pubkey', ctrlIdentity.pubkeyB64,
+    '--allow-synthetic-screen',
     '--stdio-bridge'
   ], { stdio: ['pipe', 'pipe', 'inherit'] });
 
@@ -181,17 +242,10 @@ async function main() {
   try {
     await sleep(900);
 
-    // === T2.1: Assert pc-host binds ZERO listening sockets ===
-    if (process.platform === 'linux') {
-      const ssOut = execFileSync('ss', ['-tulnp'], { encoding: 'utf8' });
-      assert.ok(
-        !ssOut.includes(`pid=${pcHost.pid},`),
-        `pc-host (pid=${pcHost.pid}) must NOT bind any listening TCP/UDP port!\n${ssOut}`
-      );
-      console.log(`PASS [T2 Zero-Port]: pc-host (pid=${pcHost.pid}) has ZERO listening host sockets.`);
-    }
+    // === T2.1: Zero listening ports (Linux + Windows) ===
+    assertZeroListeningPorts(pcHost.pid);
 
-    // === T3.1: Unauthorized controller MUST be rejected ===
+    // === T3.1: Unauthorized relay token MUST be rejected ===
     const badCtrl = new MiniWsClient('127.0.0.1', PORT);
     await badCtrl.connect();
     const badReject = new Promise((resolve) => {
@@ -201,14 +255,15 @@ async function main() {
     badCtrl.sendText(JSON.stringify({ role: 'controller', device_id: DEVICE_ID, token: 'wrong-token' }));
     assert.equal(await badReject, true, 'unauthorized controller must be rejected');
     badCtrl.close();
-    console.log('PASS [T3 Auth]: Unauthorized controller rejected by relay-server.');
+    console.log('PASS [T3.1 Relay Auth]: Unauthorized controller rejected.');
 
-    // === T3.2 + T2.2 + T4: Authorized E2EE Controller -> PTY + Desktop + HTTP 200 ===
+    // === T3.2: Authenticated relay + MITM / unpinned Ed25519 Hello MUST be rejected by pc-host ===
     const ctrl = new MiniWsClient('127.0.0.1', PORT);
     await ctrl.connect();
     const e2ee = createControllerE2ee();
 
     let authed = false;
+    let mitmRejected = false;
     let handshakeDone = false;
     let ptyOutput = '';
     let screenFrame = null;
@@ -224,9 +279,20 @@ async function main() {
       for (const f of frames) {
         if (f.streamType === 0x01) {
           const msg = JSON.parse(f.payload.toString('utf8'));
-          if (msg.type === 'HelloAck' && msg.accepted) {
-            e2ee.derive(msg.pubkey_b64);
-            handshakeDone = true;
+          if (msg.type === 'HelloAck') {
+            if (!msg.accepted) {
+              mitmRejected = true;
+            } else {
+              // Verify pc-host Ed25519 signature over HelloAck transcript
+              const ackTranscript = `zeronet-handshake-v2-ack|${DEVICE_ID}|${msg.pubkey_b64}|${e2ee.pubkeyB64}`;
+              assert.equal(
+                verifyEd25519(msg.identity_pubkey_b64, ackTranscript, msg.sig_b64),
+                true,
+                'pc-host HelloAck Ed25519 signature must be valid'
+              );
+              e2ee.derive(msg.pubkey_b64);
+              handshakeDone = true;
+            }
           }
         } else if (f.streamType === 0x03 && (f.flags & 0x08)) {
           ptyOutput += e2ee.decrypt(f.payload).toString('utf8');
@@ -241,60 +307,88 @@ async function main() {
     for (let i = 0; i < 20 && !authed; i++) await sleep(100);
     assert.ok(authed, 'authorized controller should authenticate');
 
-    // Send Controller Hello with real X25519 pubkey
-    const helloPayload = Buffer.from(JSON.stringify({
+    // Attempt MITM handshake with unpinned Ed25519 key
+    const mitmSig = attackerIdentity.sign(`zeronet-handshake-v2-hello|${DEVICE_ID}|${e2ee.pubkeyB64}`);
+    ctrl.sendBinary(encodeFrame(0, 0x01, 0x01, Buffer.from(JSON.stringify({
       type: 'Hello',
       device_id: DEVICE_ID,
-      pubkey_b64: e2ee.pubkeyB64
-    }));
-    ctrl.sendBinary(encodeFrame(0, 0x01, 0x01, helloPayload));
-    for (let i = 0; i < 30 && !handshakeDone; i++) await sleep(100);
-    assert.ok(handshakeDone, 'X25519 E2EE handshake must complete');
+      pubkey_b64: e2ee.pubkeyB64,
+      identity_pubkey_b64: attackerIdentity.pubkeyB64,
+      sig_b64: mitmSig
+    }))));
+    for (let i = 0; i < 20 && !mitmRejected; i++) await sleep(100);
+    assert.ok(mitmRejected, 'MITM / unpinned controller Hello MUST be rejected by pc-host');
+    console.log('PASS [T3.2 Anti-MITM]: Unpinned/tampered Ed25519 Hello rejected by pc-host.');
 
-    // Open PTY channel + Resize + Encrypted echo command
+    // Now send legitimate pinned Ed25519-signed Hello
+    const validSig = ctrlIdentity.sign(`zeronet-handshake-v2-hello|${DEVICE_ID}|${e2ee.pubkeyB64}`);
+    ctrl.sendBinary(encodeFrame(0, 0x01, 0x01, Buffer.from(JSON.stringify({
+      type: 'Hello',
+      device_id: DEVICE_ID,
+      pubkey_b64: e2ee.pubkeyB64,
+      identity_pubkey_b64: ctrlIdentity.pubkeyB64,
+      sig_b64: validSig
+    }))));
+    for (let i = 0; i < 30 && !handshakeDone; i++) await sleep(100);
+    assert.ok(handshakeDone, 'Authenticated Ed25519+X25519 handshake must complete');
+    console.log('PASS [T3.3 Peer Auth + Directional E2EE]: Handshake verified both ways.');
+
+    // Open PTY + Resize + Encrypted echo + Anti-replay check
     ctrl.sendBinary(encodeFrame(0, 0x01, 0x01, Buffer.from(JSON.stringify({
       type: 'OpenChannel', channel_id: 2, stream_type: 'PtyTerminal', target: null
     }))));
-    await sleep(300);
+    await sleep(400);
     ctrl.sendBinary(encodeFrame(0, 0x01, 0, Buffer.from(JSON.stringify({
       type: 'PtyResize', channel_id: 2, cols: 100, rows: 30
     }))));
-    const secretMarker = 'ZERONET_E2EE_SECRET_9942';
-    const encCmd = e2ee.encryptNext(Buffer.from(`echo ${secretMarker}\n`));
-    ctrl.sendBinary(encodeFrame(2, 0x03, 0x08, encCmd));
 
-    for (let i = 0; i < 40 && !ptyOutput.includes(secretMarker); i++) await sleep(100);
+    const secretMarker = 'ZERONET_V021_SECRET_8831';
+    const cmdLine = isWin ? `Write-Output ${secretMarker}\r\n` : `echo ${secretMarker}\n`;
+    const encCmd = e2ee.encryptNext(Buffer.from(cmdLine));
+    const frameBuf = encodeFrame(2, 0x03, 0x08, encCmd);
+    ctrl.sendBinary(frameBuf);
+
+    for (let i = 0; i < 50 && !ptyOutput.includes(secretMarker); i++) await sleep(100);
     assert.ok(ptyOutput.includes(secretMarker), `PTY must echo secret marker; got: ${ptyOutput}`);
 
-    // Close PTY channel (kills shell child)
+    // Replay the exact same encrypted frame -> pc-host anti-replay window must reject it
+    const lenBeforeReplay = ptyOutput.length;
+    ctrl.sendBinary(frameBuf);
+    await sleep(400);
+    const replayedChunk = ptyOutput.slice(lenBeforeReplay);
+    assert.ok(!replayedChunk.includes(secretMarker), 'replayed PTY frame must be rejected by rx_seq window');
+    console.log('PASS [T3.4 Anti-Replay]: Replayed encrypted PTY frame rejected.');
+
     ctrl.sendBinary(encodeFrame(0, 0x01, 0x04, Buffer.from(JSON.stringify({
       type: 'CloseChannel', channel_id: 2
     }))));
-    console.log('PASS [T2+T3 PTY E2EE]: Encrypted PTY echo, resize, and close succeeded.');
 
-    // Assert relay wire-tap NEVER saw plaintext secretMarker
+    // Wire-tap check: no plaintext on relay
     const wireBytes = fs.readFileSync(WIRE_TAP);
-    assert.ok(
-      !wireBytes.includes(Buffer.from(secretMarker)),
-      'CRITICAL: plaintext PTY secret appeared on relay wire tap!'
-    );
-    console.log('PASS [T3 Wire-Tap]: Relay never observed plaintext PTY traffic.');
+    assert.ok(!wireBytes.includes(Buffer.from(secretMarker)), 'CRITICAL: plaintext PTY secret appeared on relay wire tap!');
+    console.log('PASS [T3.5 Wire-Tap]: Relay never observed plaintext PTY traffic.');
 
-    // === T4: Open RemoteDesktop channel and verify 1fps Zstd ScreenFrame non-blank pixels ===
+    // === T4: Desktop Channel Smoke (honest source reporting + cross-platform zstd verify) ===
     ctrl.sendBinary(encodeFrame(0, 0x01, 0x01, Buffer.from(JSON.stringify({
       type: 'OpenChannel', channel_id: 1, stream_type: 'RemoteDesktop', target: null
     }))));
     for (let i = 0; i < 40 && !screenFrame; i++) await sleep(100);
     assert.ok(screenFrame, 'must receive at least one encrypted ScreenFrame');
-    const compressed = Buffer.from(screenFrame.zstd_rgba_b64, 'base64');
-    const rawRgba = execFileSync('zstd', ['-d', '--stdout'], { input: compressed });
-    assert.equal(rawRgba.length, screenFrame.width * screenFrame.height * 4, 'RGBA byte size mismatch');
-    const nonZeroPixels = rawRgba.filter((b) => b !== 0).length;
-    assert.ok(nonZeroPixels > 1000, 'ScreenFrame must contain non-blank pixels');
+    assert.ok(
+      screenFrame.source === 'win32-gdi' || screenFrame.source === 'synthetic-test-pattern',
+      `unexpected ScreenFrame source: ${screenFrame.source}`
+    );
+    const zstdStatRaw = execFileSync(PC_HOST_BIN, ['--verify-zstd'], {
+      input: screenFrame.zstd_rgba_b64,
+      encoding: 'utf8'
+    });
+    const zstdStat = JSON.parse(zstdStatRaw.trim());
+    assert.equal(zstdStat.bytes, screenFrame.width * screenFrame.height * 4, 'RGBA byte size mismatch');
+    assert.ok(zstdStat.non_zero > 1000, 'ScreenFrame must contain non-zero pixels');
     ctrl.sendBinary(encodeFrame(0, 0x01, 0x04, Buffer.from(JSON.stringify({
       type: 'CloseChannel', channel_id: 1
     }))));
-    console.log(`PASS [T4 RemoteDesktop]: Received E2EE Zstd ScreenFrame (${screenFrame.width}x${screenFrame.height}, ${nonZeroPixels} non-zero bytes).`);
+    console.log(`PASS [T4 Desktop Channel]: source=${screenFrame.source} (${screenFrame.width}x${screenFrame.height}, ${zstdStat.non_zero} non-zero bytes).`);
 
     // === T2.3: HTTP-over-USB 200 via pc-host --stdio-bridge ===
     pcHost.stdin.write(JSON.stringify({
@@ -311,8 +405,8 @@ async function main() {
 
     ctrl.close();
   } finally {
-    pcHost.kill('SIGTERM');
-    relay.kill('SIGTERM');
+    pcHost.kill();
+    relay.kill();
     fs.rmSync(WIRE_TAP, { force: true });
   }
 }

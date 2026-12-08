@@ -28,10 +28,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install libusb, zstd, and iproute2 (ss)
+      - name: Install libusb and iproute2 (ss)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libusb-1.0-0-dev pkg-config zstd iproute2
+          sudo apt-get install -y libusb-1.0-0-dev pkg-config iproute2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
@@ -41,7 +41,7 @@ jobs:
         run: cargo test --workspace
       - name: Build release binaries (pc-host & relay-server)
         run: cargo build --release --workspace
-      - name: T2+T3+T4 Run hardwareless E2E gate (Auth, E2EE, Wire-Tap, PTY, HTTP 200, Desktop 1fps, Zero-Port)
+      - name: T2+T3+T4 Run Linux E2E gate (Zero-Port, Auth, Anti-MITM, Directional E2EE, Anti-Replay, PTY, HTTP 200, Desktop Channel)
         run: node scripts/e2e_gate.mjs
       - name: Upload Linux binaries
         uses: actions/upload-artifact@v4
@@ -52,16 +52,21 @@ jobs:
             target/release/relay-server
 
   build-rust-windows:
-    name: Build Rust (Windows x86_64)
+    name: T1+T2+T3+T4 Rust Windows + E2E Gate
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Run Rust workspace tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: T1 Run Rust workspace tests
         run: cargo test --workspace
-      - name: Build release binaries
+      - name: Build release binaries (Win32 GDI capture + SendInput)
         run: cargo build --release --workspace
+      - name: T2+T3+T4 Run Windows E2E gate (netstat Zero-Port, Auth, Anti-MITM, Directional E2EE, Anti-Replay, PTY, HTTP 200, Desktop Channel)
+        run: node scripts/e2e_gate.mjs
       - name: Upload Windows binaries
         uses: actions/upload-artifact@v4
         with:
@@ -79,15 +84,12 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
-      - name: T1 Run Kotlin WireFrameTest against shared testvectors/wire_frames.json
+      - name: T1 Run Kotlin WireFrameTest via bundled Gradle Wrapper
         working-directory: android-gateway
-        run: gradle testDebugUnitTest --no-daemon --stacktrace
-      - name: Assemble Debug APK
+        run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
+      - name: Assemble Debug APK via bundled Gradle Wrapper
         working-directory: android-gateway
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
@@ -127,6 +129,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-ci
-          name: "Latest CI Build (APK + Linux/Windows Binaries)"
+          name: "Latest CI Build v0.2.1 (APK + Linux/Windows Binaries)"
           make_latest: true
           files: release-assets/*
