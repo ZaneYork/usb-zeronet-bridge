@@ -73,6 +73,29 @@ jobs:
           name: rust-windows-x86_64
           path: target/release/pc-bridge.exe
 
+  package-aoa-driver:
+    name: Package Offline AOA WinUSB Driver (zip + sha256)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build offline driver package
+        shell: pwsh
+        run: |
+          ./scripts/build-aoa-driver-package.ps1
+      - name: Show package contents
+        shell: pwsh
+        run: |
+          Get-ChildItem dist
+          Get-ChildItem dist/aoa-driver-pkg -Recurse | Select-Object FullName, Length
+          Get-Content dist/ZeroNet-AOA-WinUSB-Driver.zip.sha256
+      - name: Upload offline driver package
+        uses: actions/upload-artifact@v4
+        with:
+          name: aoa-driver-package
+          path: |
+            dist/ZeroNet-AOA-WinUSB-Driver.zip
+            dist/ZeroNet-AOA-WinUSB-Driver.zip.sha256
+
   build-desktop-windows:
     name: Package ZeroNet Desktop Tray + Browser (Windows Setup + Portable)
     needs: [build-rust-windows]
@@ -130,7 +153,7 @@ jobs:
 
   publish-release:
     name: Publish Unauthenticated Release Artifacts (Desktop Setup + Portable + APK + pc-bridge)
-    needs: [verify-protocol-js, build-rust-linux, build-rust-windows, build-desktop-windows, build-android-gateway]
+    needs: [verify-protocol-js, build-rust-linux, build-rust-windows, build-desktop-windows, build-android-gateway, package-aoa-driver]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
@@ -145,6 +168,8 @@ jobs:
           cp dist/android-gateway-debug-apk/*.apk release-assets/android-gateway-debug.apk
           cp dist/desktop-windows-x64/ZeroNet-Desktop-Setup-Windows-x64.exe release-assets/
           cp dist/desktop-windows-x64/ZeroNet-Desktop-Portable-Windows-x64.exe release-assets/
+          cp dist/aoa-driver-package/ZeroNet-AOA-WinUSB-Driver.zip release-assets/
+          cp dist/aoa-driver-package/ZeroNet-AOA-WinUSB-Driver.zip.sha256 release-assets/
       - name: Publish GitHub Release (latest-ci)
         uses: softprops/action-gh-release@v2
         with:

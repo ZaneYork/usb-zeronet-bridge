@@ -33,6 +33,7 @@
 [CmdletBinding()]
 param(
     [string]$HardwareId = 'USB\VID_18D1&PID_2D01&MI_00',
+    [string]$DriverDir,
     [switch]$Uninstall
 )
 
@@ -60,9 +61,29 @@ try {
     # 传统 BIOS / 非 UEFI 会抛异常，忽略
 }
 
-# ---- 1. 定位驱动包 ----
+# ---- 1. 定位驱动包（支持：仓库布局 / 离线压缩包布局 / -DriverDir 显式指定） ----
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$driverDir = Join-Path $repoRoot 'docs\drivers'
+$candidates = @()
+if ($DriverDir) { $candidates += [pscustomobject]@{ Source = '-DriverDir'; Path = $DriverDir } }
+$candidates += [pscustomobject]@{ Source = '包内 drivers\'; Path = (Join-Path $PSScriptRoot 'drivers') }
+$candidates += [pscustomobject]@{ Source = '仓库 docs\drivers\'; Path = (Join-Path $repoRoot 'docs\drivers') }
+
+$driverDir = $null
+foreach ($c in $candidates) {
+    if ($c.Path -and (Test-Path (Join-Path $c.Path 'aoa-accessory-18d1-2d01.inf'))) {
+        $driverDir = $c.Path
+        Write-Step "使用驱动目录（$($c.Source)）：$driverDir"
+        break
+    }
+}
+if (-not $driverDir) {
+    Write-Err '没有找到驱动文件 aoa-accessory-18d1-2d01.inf。'
+    Write-Host '  - 仓库内运行：确保 docs\drivers\ 存在'
+    Write-Host '  - 离线包内运行：确保 drivers\ 与本脚本同目录'
+    Write-Host '  - 或显式指定：-DriverDir <驱动目录>'
+    exit 1
+}
+
 $infPath = Join-Path $driverDir 'aoa-accessory-18d1-2d01.inf'
 $catPath = Join-Path $driverDir 'Android_Accessory_Interface_(Interface_0).cat'
 $cerPath = Join-Path $driverDir 'aoa-winusb-libwdi.cer'

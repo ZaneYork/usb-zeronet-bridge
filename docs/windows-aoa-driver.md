@@ -4,6 +4,28 @@
 > `DEBUG pc_bridge::usb_aoa: no AOA device yet, attempting negotiation`，
 > 或在 `WARN pc_bridge::usb_aoa: USB scan error e=Operation not supported ...` 循环的机器。
 
+## 0. 离线机器：直接拿离线驱动包（推荐）
+
+离线 PC 不需要联网、不需要 clone 仓库、不需要装任何第三方安装器：
+
+1. 联网机器下载固定链接（每次 CI 刷新，文件名恒定）：
+
+   ```text
+   https://github.com/ZaneYork/usb-zeronet-bridge/releases/download/latest-ci/ZeroNet-AOA-WinUSB-Driver.zip
+   https://github.com/ZaneYork/usb-zeronet-bridge/releases/download/latest-ci/ZeroNet-AOA-WinUSB-Driver.zip.sha256
+   ```
+
+2. 拷进 U 盘 → 离线机器解压 → 管理员 PowerShell：
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install-aoa-winusb.ps1
+   ```
+
+3. 包内容：`install-aoa-winusb.ps1`（安装/卸载）、`drivers\{inf,cat,cer}`、`README-OFFLINE.md`、`SHA256SUMS.txt`。
+
+同一份 zip 也可以本地生成：`pwsh -File scripts/build-aoa-driver-package.ps1`（产物在 `dist/`）。
+包内文件的校验和、证书指纹与 `signtool verify` 用法见包内 `README-OFFLINE.md`。
+
 ## 1. 现象与根因
 
 手机被 `pc-bridge` 用 AOA（Android Open Accessory）协议切换后，会**重新枚举**成：

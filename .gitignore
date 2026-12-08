@@ -6,3 +6,4 @@
 /android-gateway/local.properties
 .DS_Store
 *.log
+/dist
