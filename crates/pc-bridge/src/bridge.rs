@@ -320,7 +320,7 @@ pub async fn run_bridge_loop(
                     }
                     StreamType::TcpForward => {
                         if let Some(tx) = forwards.get(&frame.channel_id) {
-                            if tx.send(frame.payload.to_vec()).await.is_err() {
+                            if matches!(tx.try_send(frame.payload.to_vec()), Err(tokio::sync::mpsc::error::TrySendError::Closed(_))) {
                                 forwards.remove(&frame.channel_id);
                             }
                         }
@@ -332,7 +332,7 @@ pub async fn run_bridge_loop(
                                 .ok()
                                 .and_then(|g| g.get(&frame.channel_id).map(|p| p.tx.clone()));
                             if let Some(tx) = peer_tx {
-                                if tx.send(frame.payload.to_vec()).await.is_err() {
+                                if matches!(tx.try_send(frame.payload.to_vec()), Err(tokio::sync::mpsc::error::TrySendError::Closed(_))) {
                                     if let Ok(mut g) = map.lock() {
                                         g.remove(&frame.channel_id);
                                     }

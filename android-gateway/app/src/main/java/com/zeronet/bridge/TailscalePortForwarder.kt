@@ -3,6 +3,7 @@ package com.zeronet.bridge
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.IOException
@@ -17,24 +18,24 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Listens ONLY on the Android device's Tailscale CGNAT IP (100.64.0.0/10) on dedicated
- * high ports so controlling the Android phone itself (21118 / 8022) never conflicts with
- * controlling the offline PC:
- *   - Tailscale:31118 -> USB AOA -> Offline PC 127.0.0.1:21118 (RustDesk Direct)
- *   - Tailscale:32222 -> USB AOA -> Offline PC 127.0.0.1:22    (OpenSSH)
- *
- * v2.0.3: Supports seamless USB transport hot-swap via `updateUsbSender()` and
- * `closeActiveClientSocketsOnly()` so ServerSocket listeners stay alive across USB EIO glitches.
+ * high ports (31118 -> PC RustDesk 21118, 32222 -> PC SSH 22).
+ * v2.3.2: Per-channel non-blocking write queue so slow remote clients never stall USB readLoop.
  */
 class TailscalePortForwarder(
     private val scope: CoroutineScope,
     sendUsbFrame: (WireFrame) -> Boolean,
     private val onListenerError: (String) -> Unit = {}
 ) {
+    private data class ForwardConn(
+        val socket: Socket,
+        val writeQueue: Channel<ByteArray>
+    )
+
     @Volatile
     private var usbSender: (WireFrame) -> Boolean = sendUsbFrame
 
     private val nextChannelId = AtomicInteger(100)
-    private val activeSockets = ConcurrentHashMap<Int, Socket>()
+    private val activeConns = ConcurrentHashMap<Int, ForwardConn>()
     private val serverSockets = mutableListOf<ServerSocket>()
     val errorCount = AtomicInteger(0)
     @Volatile
@@ -45,11 +46,13 @@ class TailscalePortForwarder(
         usbSender = newSender
     }
 
-    /** Closes active client TCP connections without tearing down the 31118/32222 ServerSocket listeners. */
     fun closeActiveClientSocketsOnly() {
-        val keys = activeSockets.keys.toList()
+        val keys = activeConns.keys.toList()
         for (k in keys) {
-            activeSockets.remove(k)?.let { runCatching { it.close() } }
+            activeConns.remove(k)?.let {
+                it.writeQueue.close()
+                runCatching { it.socket.close() }
+            }
         }
     }
 
@@ -67,7 +70,6 @@ class TailscalePortForwarder(
         return boundHost
     }
 
-    /** Starts a single listener and returns its bound port (useful for unit tests with port=0). */
     fun startSingleListener(bindAddr: InetAddress, listenPort: Int, pcTarget: String): Int {
         val server = ServerSocket(listenPort, 16, bindAddr)
         synchronized(serverSockets) { serverSockets.add(server) }
@@ -116,8 +118,10 @@ class TailscalePortForwarder(
     }
 
     private fun handleAcceptedSocket(sock: Socket, pcTarget: String) {
+        runCatching { sock.tcpNoDelay = true }
         val chId = nextChannelId.getAndIncrement()
-        activeSockets[chId] = sock
+        val writeQueue = Channel<ByteArray>(capacity = 128)
+        activeConns[chId] = ForwardConn(sock, writeQueue)
 
         val openMsg = JSONObject()
             .put("type", "OpenForward")
@@ -140,6 +144,25 @@ class TailscalePortForwarder(
             return
         }
 
+        // Dedicated non-blocking writer coroutine for PC -> client return bytes
+        scope.launch(Dispatchers.IO) {
+            try {
+                val out = sock.getOutputStream()
+                for (chunk in writeQueue) {
+                    out.write(chunk)
+                    out.flush()
+                }
+            } catch (e: Exception) {
+                if (!sock.isClosed) {
+                    errorCount.incrementAndGet()
+                    logError("Failed writing PC return data to client socket ch=$chId", e)
+                }
+            } finally {
+                closeChannel(chId, notifyPc = true)
+            }
+        }
+
+        // Reader coroutine for client -> PC bytes
         scope.launch(Dispatchers.IO) {
             val buf = ByteArray(16384)
             try {
@@ -173,15 +196,12 @@ class TailscalePortForwarder(
         }
     }
 
+    /** Strictly non-blocking: never stalls BridgeService USB readLoop! */
     fun onUsbForwardData(channelId: Int, payload: ByteArray) {
-        val sock = activeSockets[channelId] ?: return
-        try {
-            val out = sock.getOutputStream()
-            out.write(payload)
-            out.flush()
-        } catch (e: Exception) {
+        val conn = activeConns[channelId] ?: return
+        val res = conn.writeQueue.trySend(payload)
+        if (res.isFailure) {
             errorCount.incrementAndGet()
-            logError("Failed writing PC return data to client socket ch=$channelId", e)
             closeChannel(channelId, notifyPc = true)
         }
     }
@@ -208,9 +228,9 @@ class TailscalePortForwarder(
     }
 
     private fun closeChannel(channelId: Int, notifyPc: Boolean) {
-        activeSockets.remove(channelId)?.let { sock ->
-            runCatching { sock.close() }
-        }
+        val conn = activeConns.remove(channelId) ?: return
+        conn.writeQueue.close()
+        runCatching { conn.socket.close() }
         if (notifyPc) {
             val closeMsg = JSONObject()
                 .put("type", "CloseChannel")

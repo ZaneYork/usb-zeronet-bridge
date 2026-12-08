@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use bytes::BytesMut;
 use rusb::{Context as UsbContext, DeviceHandle, Direction, TransferType, UsbContext as _};
+use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -23,7 +24,7 @@ const AOA_URI: &str = "https://github.com/ZaneYork/usb-zeronet-bridge";
 const AOA_SERIAL: &str = "ZN-AOA-0002";
 
 const BULK_TIMEOUT: Duration = Duration::from_millis(500);
-const READ_BUF_SIZE: usize = 16 * 1024;
+const READ_BUF_SIZE: usize = 32 * 1024;
 const MAX_CONSECUTIVE_STALLS: u32 = 3;
 
 fn now_ms() -> u64 {
@@ -34,7 +35,7 @@ fn now_ms() -> u64 {
 }
 
 struct AoaEndpoints {
-    handle: DeviceHandle<UsbContext>,
+    handle: Arc<DeviceHandle<UsbContext>>,
     iface: u8,
     ep_in: u8,
     ep_out: u8,
@@ -110,7 +111,7 @@ fn find_accessory_device(ctx: &UsbContext, last_access_warn: &mut Option<Instant
                         Ok(()) => {
                             *last_access_warn = None;
                             return Some(AoaEndpoints {
-                                handle,
+                                handle: Arc::new(handle),
                                 iface: iface_num,
                                 ep_in: i,
                                 ep_out: o,
@@ -212,6 +213,10 @@ fn try_negotiate_aoa(ctx: &UsbContext) -> bool {
     false
 }
 
+/// Full-duplex two-thread USB AOA transport (v2.3.2):
+/// - Dedicated Bulk-IN reader thread never blocks on Bulk-OUT writes (eliminates deadlock).
+/// - Dedicated Bulk-OUT writer thread prioritizes Control & TcpForward (RustDesk/SSH) ahead of
+///   OutboundTcp (browser) traffic so heavy browsing never starves RustDesk/SSH.
 pub async fn spawn_aoa_transport(
     shutdown: Arc<AtomicBool>,
     usb_connected: Arc<AtomicBool>,
@@ -221,8 +226,8 @@ pub async fn spawn_aoa_transport(
     mpsc::Receiver<Frame>,
     std::thread::JoinHandle<()>,
 )> {
-    let (out_tx, mut out_rx) = mpsc::channel::<Frame>(256);
-    let (in_tx, in_rx) = mpsc::channel::<Frame>(256);
+    let (out_tx, mut out_rx) = mpsc::channel::<Frame>(2048);
+    let (in_tx, in_rx) = mpsc::channel::<Frame>(2048);
 
     let join = std::thread::spawn(move || {
         let mut last_access_warn: Option<Instant> = None;
@@ -243,93 +248,119 @@ pub async fn spawn_aoa_transport(
                         iface = ep.iface,
                         ep_in = ep.ep_in,
                         ep_out = ep.ep_out,
-                        "USB AOA accessory connected"
+                        "USB AOA accessory connected (full-duplex + QoS priority)"
                     );
                     usb_connected.store(true, Ordering::Release);
-                    // Send one fresh heartbeat immediately on connect (never queued/backlogged)
                     heartbeat_pending.store(true, Ordering::Release);
 
-                    let mut read_acc = BytesMut::with_capacity(READ_BUF_SIZE * 2);
-                    let mut tmp = vec![0u8; READ_BUF_SIZE];
-                    let mut consecutive_stalls: u32 = 0;
+                    let session_alive = Arc::new(AtomicBool::new(true));
 
-                    'connected: loop {
-                        if shutdown.load(Ordering::Relaxed) {
-                            info!("USB thread stopping cleanly; releasing AOA interface");
-                            break 'connected;
+                    // Spawn dedicated Bulk-IN reader thread so reads NEVER wait on Bulk-OUT writes
+                    let rd_handle = ep.handle.clone();
+                    let rd_ep_in = ep.ep_in;
+                    let rd_alive = session_alive.clone();
+                    let rd_shutdown = shutdown.clone();
+                    let rd_in_tx = in_tx.clone();
+
+                    let reader_thread = std::thread::spawn(move || {
+                        let mut read_acc = BytesMut::with_capacity(READ_BUF_SIZE * 2);
+                        let mut tmp = vec![0u8; READ_BUF_SIZE];
+                        let mut consecutive_stalls: u32 = 0;
+
+                        while rd_alive.load(Ordering::Acquire) && !rd_shutdown.load(Ordering::Relaxed) {
+                            match rd_handle.read_bulk(rd_ep_in, &mut tmp, Duration::from_millis(50)) {
+                                Ok(n) if n > 0 => {
+                                    consecutive_stalls = 0;
+                                    read_acc.extend_from_slice(&tmp[..n]);
+                                    loop {
+                                        match Frame::decode(&mut read_acc) {
+                                            Ok(Some(frame)) => {
+                                                if rd_in_tx.blocking_send(frame).is_err() {
+                                                    rd_alive.store(false, Ordering::Release);
+                                                    return;
+                                                }
+                                            }
+                                            Ok(None) => break,
+                                            Err(e) => {
+                                                warn!(?e, "corrupted USB frame header; resyncing stream");
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(_) | Err(rusb::Error::Timeout) => {
+                                    consecutive_stalls = 0;
+                                }
+                                Err(rusb::Error::Pipe) => {
+                                    consecutive_stalls += 1;
+                                    warn!(consecutive_stalls, "USB Bulk-IN stalled (Pipe); invoking clear_halt");
+                                    if rd_handle.clear_halt(rd_ep_in).is_err()
+                                        || consecutive_stalls >= MAX_CONSECUTIVE_STALLS
+                                    {
+                                        rd_alive.store(false, Ordering::Release);
+                                        return;
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!(?e, "USB bulk read disconnected; signaling reconnect");
+                                    rd_alive.store(false, Ordering::Release);
+                                    return;
+                                }
+                            }
+                        }
+                    });
+
+                    // Current thread runs Bulk-OUT writer with 2-level QoS priority queue
+                    let mut hi_q: VecDeque<Frame> = VecDeque::with_capacity(256);
+                    let mut lo_q: VecDeque<Frame> = VecDeque::with_capacity(512);
+
+                    while session_alive.load(Ordering::Acquire) && !shutdown.load(Ordering::Relaxed) {
+                        // Drain all ready frames from out_rx into priority queues
+                        while let Ok(frame) = out_rx.try_recv() {
+                            match frame.stream_type {
+                                StreamType::Control | StreamType::TcpForward => hi_q.push_back(frame),
+                                StreamType::OutboundTcp | StreamType::HttpProxy => {
+                                    if lo_q.len() < 1024 {
+                                        lo_q.push_back(frame);
+                                    }
+                                }
+                            }
                         }
 
-                        // Single-slot coalesced heartbeat: at most 1 fresh heartbeat ever sent
+                        // 1. Single-slot coalesced heartbeat (highest priority)
                         if heartbeat_pending.swap(false, Ordering::AcqRel) {
                             if let Ok(hb) = serde_json::to_vec(&ControlMsg::Heartbeat { ts_ms: now_ms() }) {
                                 if let Ok(raw) = Frame::new(0, StreamType::Control, 0, hb).encode() {
                                     if let Err(e) = write_all_bulk(&ep.handle, ep.ep_out, &raw) {
-                                        warn!(?e, "USB bulk write failed on heartbeat; dropping handle for reconnect");
-                                        break 'connected;
+                                        warn!(?e, "USB bulk write failed on heartbeat");
+                                        session_alive.store(false, Ordering::Release);
+                                        break;
                                     }
                                 }
                             }
                         }
 
-                        while let Ok(frame) = out_rx.try_recv() {
+                        // 2. Prioritize Control + RustDesk/SSH (hi_q) over browser traffic (lo_q)
+                        let next_frame = hi_q.pop_front().or_else(|| lo_q.pop_front());
+                        if let Some(frame) = next_frame {
                             match frame.encode() {
                                 Ok(raw) => {
                                     if let Err(e) = write_all_bulk(&ep.handle, ep.ep_out, &raw) {
                                         warn!(?e, "USB bulk write failed; dropping handle for reconnect");
-                                        break 'connected;
+                                        session_alive.store(false, Ordering::Release);
+                                        break;
                                     }
                                 }
                                 Err(e) => warn!(?e, "frame encode error"),
                             }
-                        }
-
-                        match ep.handle.read_bulk(ep.ep_in, &mut tmp, Duration::from_millis(50)) {
-                            Ok(n) if n > 0 => {
-                                consecutive_stalls = 0;
-                                read_acc.extend_from_slice(&tmp[..n]);
-                                loop {
-                                    match Frame::decode(&mut read_acc) {
-                                        Ok(Some(frame)) => {
-                                            if in_tx.blocking_send(frame).is_err() {
-                                                break 'connected;
-                                            }
-                                        }
-                                        Ok(None) => break,
-                                        Err(e) => {
-                                            warn!(?e, "corrupted USB frame header; resyncing stream");
-                                            continue;
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(_) => {
-                                consecutive_stalls = 0;
-                            }
-                            Err(rusb::Error::Timeout) => {
-                                consecutive_stalls = 0;
-                            }
-                            Err(rusb::Error::Pipe) => {
-                                // Recoverable USB endpoint STALL: clear_halt without tearing down the session
-                                consecutive_stalls += 1;
-                                warn!(
-                                    consecutive_stalls,
-                                    "USB Bulk-IN endpoint stalled (Pipe); invoking clear_halt"
-                                );
-                                if let Err(ce) = ep.handle.clear_halt(ep.ep_in) {
-                                    warn!(?ce, "clear_halt(ep_in) failed; reconnecting");
-                                    break 'connected;
-                                }
-                                if consecutive_stalls >= MAX_CONSECUTIVE_STALLS {
-                                    warn!("too many consecutive USB stalls; releasing handle for reconnect");
-                                    break 'connected;
-                                }
-                            }
-                            Err(e) => {
-                                warn!(?e, "USB bulk read disconnected; releasing handle for reconnect");
-                                break 'connected;
-                            }
+                        } else {
+                            // Idle sleep (2ms keeps latency near-zero while avoiding 100% CPU spin)
+                            std::thread::sleep(Duration::from_millis(2));
                         }
                     }
+
+                    session_alive.store(false, Ordering::Release);
+                    let _ = reader_thread.join();
 
                     usb_connected.store(false, Ordering::Release);
                     heartbeat_pending.store(false, Ordering::Release);
@@ -417,7 +448,6 @@ pub async fn spawn_mock_usb_transport(
     Ok((out_tx, in_rx))
 }
 
-/// Bulk-OUT write with single automatic `clear_halt` recovery on USB endpoint STALL (`rusb::Error::Pipe`).
 fn write_all_bulk(handle: &DeviceHandle<UsbContext>, ep_out: u8, mut data: &[u8]) -> Result<()> {
     let mut retried_stall = false;
     while !data.is_empty() {

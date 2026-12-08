@@ -3,24 +3,32 @@ package com.zeronet.bridge
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
 
 /**
- * Executes raw outbound internet TCP connections on Android for the controlled PC browser
- * (HTTP CONNECT / native Chromium TLS). Android never terminates TLS or modifies HTTP headers,
- * preserving authentic Chrome JA3/JA4 TLS fingerprints, HTTP/2, WebSockets, and Cookies.
+ * Non-blocking raw outbound TCP/TLS executor for the controlled PC browser (v2.3.2).
+ * Each channel has its own bounded Channel<ByteArray> + writer coroutine so a slow website
+ * or tracker NEVER blocks Android's USB readLoop or starves RustDesk/SSH.
  */
 class OutboundTcpExecutor(
     private val scope: CoroutineScope,
     sendUsbFrame: (WireFrame) -> Boolean
 ) {
+    private data class OutboundConn(
+        val socket: Socket,
+        val writeQueue: Channel<ByteArray>
+    )
+
     @Volatile
     private var usbSender: (WireFrame) -> Boolean = sendUsbFrame
-    private val activeSockets = ConcurrentHashMap<Int, Socket>()
+    private val activeConns = ConcurrentHashMap<Int, OutboundConn>()
+    private val concurrencyLimit = Semaphore(64)
 
     fun updateUsbSender(newSender: (WireFrame) -> Boolean) {
         usbSender = newSender
@@ -39,7 +47,7 @@ class OutboundTcpExecutor(
                 }
                 "CloseChannel" -> {
                     val chId = obj.getInt("channel_id")
-                    if (activeSockets.containsKey(chId)) {
+                    if (activeConns.containsKey(chId)) {
                         closeChannel(chId, notifyPc = false)
                         true
                     } else {
@@ -55,12 +63,37 @@ class OutboundTcpExecutor(
     }
 
     private fun openOutbound(channelId: Int, host: String, port: Int) {
+        if (!concurrencyLimit.tryAcquire()) {
+            sendAck(channelId, accepted = false, error = "max concurrent browser tunnels (64) reached")
+            return
+        }
+
         scope.launch(Dispatchers.IO) {
+            var registered = false
             try {
                 val sock = Socket()
                 sock.tcpNoDelay = true
-                sock.connect(InetSocketAddress(host, port), 15_000)
-                activeSockets[channelId] = sock
+                sock.soTimeout = 30_000
+                sock.connect(InetSocketAddress(host, port), 10_000)
+
+                val writeQueue = Channel<ByteArray>(capacity = 64)
+                val conn = OutboundConn(sock, writeQueue)
+                activeConns[channelId] = conn
+                registered = true
+
+                // Dedicated non-blocking writer coroutine for this socket
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val out = sock.getOutputStream()
+                        for (chunk in writeQueue) {
+                            out.write(chunk)
+                            out.flush()
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        closeChannel(channelId, notifyPc = true)
+                    }
+                }
 
                 sendAck(channelId, accepted = true, error = null)
 
@@ -73,22 +106,24 @@ class OutboundTcpExecutor(
                     if (!ok) break
                 }
             } catch (e: Exception) {
-                if (!activeSockets.containsKey(channelId)) {
+                if (!registered) {
                     sendAck(channelId, accepted = false, error = e.message ?: e.javaClass.simpleName)
                 }
             } finally {
-                closeChannel(channelId, notifyPc = true)
+                if (registered) {
+                    closeChannel(channelId, notifyPc = true)
+                } else {
+                    concurrencyLimit.release()
+                }
             }
         }
     }
 
+    /** Strictly non-blocking: never stalls BridgeService USB readLoop! */
     fun onOutboundData(channelId: Int, payload: ByteArray) {
-        val sock = activeSockets[channelId] ?: return
-        try {
-            val out = sock.getOutputStream()
-            out.write(payload)
-            out.flush()
-        } catch (_: Exception) {
+        val conn = activeConns[channelId] ?: return
+        val result = conn.writeQueue.trySend(payload)
+        if (result.isFailure) {
             closeChannel(channelId, notifyPc = true)
         }
     }
@@ -105,7 +140,10 @@ class OutboundTcpExecutor(
     }
 
     private fun closeChannel(channelId: Int, notifyPc: Boolean) {
-        activeSockets.remove(channelId)?.let { runCatching { it.close() } }
+        val removed = activeConns.remove(channelId) ?: return
+        removed.writeQueue.close()
+        runCatching { removed.socket.close() }
+        concurrencyLimit.release()
         if (notifyPc) {
             val obj = JSONObject()
                 .put("type", "CloseChannel")
@@ -117,9 +155,9 @@ class OutboundTcpExecutor(
     }
 
     fun closeAll() {
-        val keys = activeSockets.keys.toList()
+        val keys = activeConns.keys.toList()
         for (k in keys) {
-            activeSockets.remove(k)?.let { runCatching { it.close() } }
+            closeChannel(k, notifyPc = false)
         }
     }
 

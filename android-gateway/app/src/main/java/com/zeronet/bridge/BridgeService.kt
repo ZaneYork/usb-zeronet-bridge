@@ -20,6 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -39,8 +40,11 @@ class BridgeService : Service() {
     private var forwarder: TailscalePortForwarder? = null
     private var outboundTcp: OutboundTcpExecutor? = null
     private var readJob: Job? = null
+    private var writeJob: Job? = null
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
+    private var hiPriUsbTx: Channel<WireFrame>? = null
+    private var loPriUsbTx: Channel<WireFrame>? = null
     private val httpExecutor = HttpProxyExecutor()
 
     private val detachReceiver = object : BroadcastReceiver() {
@@ -105,7 +109,7 @@ class BridgeService : Service() {
 
         val fwd = TailscalePortForwarder(
             scope = scope,
-            sendUsbFrame = { frame -> transport.writeFrame(frame) },
+            sendUsbFrame = { false },
             onListenerError = { err ->
                 if (activeSessionId == mySessionId) {
                     updateNotification("端口监听异常: $err")
@@ -115,7 +119,7 @@ class BridgeService : Service() {
         )
         val bound = fwd.start(rustdeskPort = 31118, sshPort = 32222)
         forwarder = fwd
-        outboundTcp = OutboundTcpExecutor(scope) { frame -> transport.writeFrame(frame) }
+        outboundTcp = OutboundTcpExecutor(scope) { false }
 
         attachTransportToSession(mySessionId, accessory, transport, fwd, bound, isReconnect = false)
         return START_NOT_STICKY
@@ -131,8 +135,37 @@ class BridgeService : Service() {
     ) {
         usbTransport = transport
         activeAccessory = accessory
-        fwd.updateUsbSender { frame -> transport.writeFrame(frame) }
-        outboundTcp?.updateUsbSender { frame -> transport.writeFrame(frame) }
+
+        // v2.3.2: Priority USB writer queues (Control + RustDesk/SSH ALWAYS jump ahead of browser traffic)
+        hiPriUsbTx?.close()
+        loPriUsbTx?.close()
+        val hiQ = Channel<WireFrame>(capacity = 512)
+        val loQ = Channel<WireFrame>(capacity = 512)
+        hiPriUsbTx = hiQ
+        loPriUsbTx = loQ
+
+        val enqueueFrame: (WireFrame) -> Boolean = { frame ->
+            val targetQ = when (frame.streamType) {
+                WireFrame.STREAM_CONTROL, WireFrame.STREAM_TCP_FORWARD -> hiQ
+                else -> loQ
+            }
+            targetQ.trySend(frame).isSuccess
+        }
+
+        fwd.updateUsbSender(enqueueFrame)
+        outboundTcp?.updateUsbSender(enqueueFrame)
+
+        writeJob?.cancel()
+        writeJob = scope.launch {
+            while (isActive && activeSessionId == mySessionId) {
+                val next = hiQ.tryReceive().getOrNull() ?: loQ.tryReceive().getOrNull()
+                if (next != null) {
+                    transport.writeFrame(next)
+                } else {
+                    delay(2)
+                }
+            }
+        }
 
         val lastPcActivityElapsed = AtomicLong(SystemClock.elapsedRealtime())
         val pcAlive = AtomicBoolean(true)
@@ -173,8 +206,8 @@ class BridgeService : Service() {
                             .put("ts_ms", System.currentTimeMillis())
                             .toString()
                             .toByteArray(Charsets.UTF_8)
-                        val wrote = transport.writeFrame(WireFrame(0, WireFrame.STREAM_CONTROL, 0, hbPayload))
-                        if (!wrote) {
+                        val queued = enqueueFrame(WireFrame(0, WireFrame.STREAM_CONTROL, 0, hbPayload))
+                        if (!queued) {
                             val nextDelay = (probeDelayMs.get() * 2).coerceAtMost(HEARTBEAT_MAX_BACKOFF_MS)
                             probeDelayMs.set(nextDelay)
                         }
@@ -210,9 +243,7 @@ class BridgeService : Service() {
                         WireFrame.STREAM_HTTP_PROXY -> {
                             scope.launch {
                                 val respBytes = httpExecutor.execute(frame.payload)
-                                transport.writeFrame(
-                                    WireFrame(frame.channelId, WireFrame.STREAM_HTTP_PROXY, 0, respBytes)
-                                )
+                                enqueueFrame(WireFrame(frame.channelId, WireFrame.STREAM_HTTP_PROXY, 0, respBytes))
                             }
                         }
                     }
@@ -234,6 +265,10 @@ class BridgeService : Service() {
 
         heartbeatJob?.cancel()
         heartbeatJob = null
+        writeJob?.cancel()
+        writeJob = null
+        hiPriUsbTx?.close()
+        loPriUsbTx?.close()
         usbTransport?.close()
         usbTransport = null
         outboundTcp?.closeAll()
@@ -282,6 +317,12 @@ class BridgeService : Service() {
         reconnectJob = null
         heartbeatJob?.cancel()
         heartbeatJob = null
+        writeJob?.cancel()
+        writeJob = null
+        hiPriUsbTx?.close()
+        hiPriUsbTx = null
+        loPriUsbTx?.close()
+        loPriUsbTx = null
         usbTransport?.close()
         usbTransport = null
         readJob?.cancel()
@@ -323,7 +364,7 @@ class BridgeService : Service() {
             NotificationChannel(channelId, "ZeroNet Tailscale USB Bridge", NotificationManager.IMPORTANCE_LOW)
         )
         return Notification.Builder(this, channelId)
-            .setContentTitle("ZeroNet USB Bridge v2.2.0")
+            .setContentTitle("ZeroNet USB Bridge v2.3.2")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .build()
