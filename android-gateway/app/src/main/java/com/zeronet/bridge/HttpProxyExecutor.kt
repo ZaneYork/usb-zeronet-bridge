@@ -9,6 +9,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
 
 class HttpProxyExecutor {
@@ -33,7 +34,13 @@ class HttpProxyExecutor {
                 val pair = headersArr.getJSONArray(i)
                 val k = pair.getString(0)
                 val v = pair.getString(1)
-                if (k.equals("host", ignoreCase = true) || k.equals("content-length", ignoreCase = true)) {
+                // Strip hop-by-hop and Accept-Encoding so OkHttp handles gzip transparently
+                // and always returns decoded bytes to Electron (fixes Brotli/Gzip mojibake)
+                if (k.equals("host", ignoreCase = true) ||
+                    k.equals("content-length", ignoreCase = true) ||
+                    k.equals("accept-encoding", ignoreCase = true) ||
+                    k.equals("connection", ignoreCase = true)
+                ) {
                     continue
                 }
                 if (k.equals("content-type", ignoreCase = true)) contentType = v
@@ -54,11 +61,35 @@ class HttpProxyExecutor {
                 for ((name, value) in res.headers) {
                     resHeaders.put(JSONArray().put(name).put(value))
                 }
-                val bytes = res.body?.bytes() ?: ByteArray(0)
-                respObj.put("status", res.code)
-                respObj.put("headers", resHeaders)
-                respObj.put("body_b64", Base64.encodeToString(bytes, Base64.NO_WRAP))
-                respObj.put("error", JSONObject.NULL)
+
+                // Enforce 10 MiB raw body cap so Base64-encoded JSON never exceeds 16 MiB USB frame limit
+                val rawStream = res.body?.byteStream()
+                val out = ByteArrayOutputStream()
+                var tooLarge = false
+                if (rawStream != null) {
+                    val buf = ByteArray(16384)
+                    while (true) {
+                        val n = rawStream.read(buf)
+                        if (n <= 0) break
+                        if (out.size() + n > MAX_RAW_BODY_BYTES) {
+                            tooLarge = true
+                            break
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+
+                if (tooLarge) {
+                    respObj.put("status", 413)
+                    respObj.put("headers", JSONArray())
+                    respObj.put("body_b64", "")
+                    respObj.put("error", "response body exceeds 10 MiB USB proxy limit")
+                } else {
+                    respObj.put("status", res.code)
+                    respObj.put("headers", resHeaders)
+                    respObj.put("body_b64", Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
+                    respObj.put("error", JSONObject.NULL)
+                }
             }
         } catch (e: Exception) {
             respObj.put("status", 502)
@@ -67,5 +98,9 @@ class HttpProxyExecutor {
             respObj.put("error", e.message ?: "proxy error")
         }
         respObj.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    companion object {
+        private const val MAX_RAW_BODY_BYTES = 10 * 1024 * 1024
     }
 }

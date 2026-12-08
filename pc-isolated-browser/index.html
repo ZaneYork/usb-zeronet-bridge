@@ -4,32 +4,270 @@
   <meta charset="UTF-8" />
   <title>ZeroNet 受控隔离浏览器</title>
   <style>
-    body { font-family: system-ui, sans-serif; margin: 0; background: #111827; color: #f3f4f6; }
-    .bar { display: flex; gap: 8px; padding: 10px 14px; background: #1f2937; align-items: center; }
-    input { flex: 1; padding: 8px 12px; border-radius: 6px; border: 1px solid #374151; background: #111827; color: #fff; }
-    button { padding: 8px 16px; border-radius: 6px; border: none; background: #2563eb; color: #fff; cursor: pointer; }
-    .badge { font-size: 12px; padding: 4px 8px; border-radius: 999px; background: #065f46; color: #a7f3d0; }
-    .notice { padding: 32px; max-width: 720px; margin: 40px auto; background: #1f2937; border-radius: 12px; line-height: 1.7; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; height: 100%; overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: #0f172a; color: #e2e8f0;
+      display: flex; flex-direction: column;
+    }
+    /* Tab bar */
+    .tab-bar {
+      display: flex; align-items: center; gap: 4px;
+      padding: 6px 8px 0 8px; background: #0b1120;
+      border-bottom: 1px solid #1e293b; user-select: none;
+      overflow-x: auto;
+    }
+    .tab {
+      display: flex; align-items: center; gap: 8px;
+      max-width: 220px; min-width: 110px; padding: 7px 10px;
+      border-radius: 8px 8px 0 0; background: #1e293b; color: #94a3b8;
+      font-size: 13px; cursor: pointer; flex-shrink: 0;
+    }
+    .tab.active { background: #1f2937; color: #f8fafc; font-weight: 500; }
+    .tab-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .tab-close {
+      width: 18px; height: 18px; border-radius: 50%; border: none;
+      background: transparent; color: #94a3b8; cursor: pointer;
+      display: flex; align-items: center; justify-content: center; font-size: 14px;
+    }
+    .tab-close:hover { background: #334155; color: #fff; }
+    .new-tab-btn {
+      width: 28px; height: 28px; border-radius: 6px; border: none;
+      background: transparent; color: #cbd5e1; font-size: 18px; cursor: pointer;
+      margin-bottom: 4px;
+    }
+    .new-tab-btn:hover { background: #1e293b; }
+
+    /* Navigation toolbar */
+    .toolbar {
+      display: flex; align-items: center; gap: 8px;
+      padding: 8px 12px; background: #1f2937; border-bottom: 1px solid #374151;
+    }
+    .nav-btn {
+      width: 32px; height: 32px; border-radius: 6px; border: none;
+      background: #374151; color: #f3f4f6; font-size: 15px; cursor: pointer;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .nav-btn:hover:not(:disabled) { background: #4b5563; }
+    .nav-btn:disabled { opacity: 0.4; cursor: default; }
+    .url-input {
+      flex: 1; height: 34px; padding: 0 12px; border-radius: 17px;
+      border: 1px solid #4b5563; background: #111827; color: #f9fafb;
+      font-size: 14px; outline: none;
+    }
+    .url-input:focus { border-color: #3b82f6; }
+    .go-btn {
+      height: 34px; padding: 0 14px; border-radius: 17px; border: none;
+      background: #2563eb; color: #fff; font-size: 13px; cursor: pointer;
+    }
+    .go-btn:hover { background: #1d4ed8; }
+    .status-pill {
+      display: flex; align-items: center; gap: 6px;
+      padding: 5px 10px; border-radius: 999px; font-size: 12px;
+      background: #374151; color: #e5e7eb; white-space: nowrap; cursor: pointer;
+    }
+    .status-dot { width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; }
+    .status-pill.connected .status-dot { background: #10b981; }
+    .status-pill.connected { background: #064e3b; color: #a7f3d0; }
+    .status-pill.error .status-dot { background: #ef4444; }
+    .status-pill.error { background: #7f1d1d; color: #fecaca; }
+
+    /* Viewport container */
+    .viewport { position: relative; flex: 1; background: #0f172a; }
+    webview {
+      position: absolute; inset: 0; width: 100%; height: 100%;
+      display: none; background: #ffffff;
+    }
+    webview.active { display: flex; }
   </style>
 </head>
 <body>
-  <div class="bar">
-    <span class="badge">USB AOA 零 IP 隔离中</span>
-    <input id="url" type="url" value="https://example.com" placeholder="输入要通过 Android 代理访问的网址..." />
-    <button onclick="navigate()">访问</button>
+  <div class="tab-bar" id="tabBar">
+    <button class="new-tab-btn" id="newTabBtn" title="新建标签页 (Ctrl+T)">+</button>
   </div>
-  <div class="notice">
-    <h2>受控隔离浏览器已就绪</h2>
-    <p>所有 <code>http://</code> 与 <code>https://</code> 请求均在进程内被拦截，通过匿名管道经 <strong>pc-host → USB AOA → Android</strong> 执行。离线 PC 宿主机无任何虚拟网卡、无监听端口，其他本机应用无法接入互联网。</p>
+
+  <div class="toolbar">
+    <button class="nav-btn" id="backBtn" title="后退" disabled>←</button>
+    <button class="nav-btn" id="forwardBtn" title="前进" disabled>→</button>
+    <button class="nav-btn" id="reloadBtn" title="刷新 / 停止">↻</button>
+    <button class="nav-btn" id="homeBtn" title="主页">⌂</button>
+    <input class="url-input" id="urlInput" type="text" placeholder="输入网址（例如 example.com 或 https://...）后按回车..." />
+    <button class="go-btn" id="goBtn">访问</button>
+    <div class="status-pill" id="statusPill" title="点击重启 USB AOA 桥接">
+      <span class="status-dot"></span>
+      <span id="statusText">正在启动 USB 桥接...</span>
+    </div>
   </div>
+
+  <div class="viewport" id="viewport"></div>
+
   <script>
-    function navigate() {
-      const target = document.getElementById('url').value.trim();
-      if (target) window.location.href = target;
+    const HOME_URL = 'https://example.com';
+    const tabBar = document.getElementById('tabBar');
+    const newTabBtn = document.getElementById('newTabBtn');
+    const viewport = document.getElementById('viewport');
+    const urlInput = document.getElementById('urlInput');
+    const backBtn = document.getElementById('backBtn');
+    const forwardBtn = document.getElementById('forwardBtn');
+    const reloadBtn = document.getElementById('reloadBtn');
+    const homeBtn = document.getElementById('homeBtn');
+    const goBtn = document.getElementById('goBtn');
+    const statusPill = document.getElementById('statusPill');
+    const statusText = document.getElementById('statusText');
+
+    let nextTabId = 1;
+    let activeTabId = null;
+    const tabs = new Map();
+
+    function normalizeUrl(raw) {
+      const s = raw.trim();
+      if (!s) return HOME_URL;
+      if (/^https?:\/\//i.test(s)) return s;
+      if (/^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(\/.*)?$/.test(s)) return 'https://' + s;
+      return 'https://www.bing.com/search?q=' + encodeURIComponent(s);
     }
-    document.getElementById('url').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') navigate();
+
+    function updateNavState() {
+      const tab = tabs.get(activeTabId);
+      if (!tab) return;
+      urlInput.value = tab.url || '';
+      try {
+        backBtn.disabled = !tab.webview.canGoBack();
+        forwardBtn.disabled = !tab.webview.canGoForward();
+      } catch (_) {
+        backBtn.disabled = true;
+        forwardBtn.disabled = true;
+      }
+      reloadBtn.textContent = tab.loading ? '✕' : '↻';
+    }
+
+    function activateTab(id) {
+      if (!tabs.has(id)) return;
+      activeTabId = id;
+      for (const [tid, t] of tabs) {
+        t.tabEl.classList.toggle('active', tid === id);
+        t.webview.classList.toggle('active', tid === id);
+      }
+      updateNavState();
+    }
+
+    function closeTab(id) {
+      const tab = tabs.get(id);
+      if (!tab) return;
+      tab.tabEl.remove();
+      tab.webview.remove();
+      tabs.delete(id);
+      if (tabs.size === 0) {
+        createTab(HOME_URL);
+      } else if (activeTabId === id) {
+        const lastId = Array.from(tabs.keys()).pop();
+        activateTab(lastId);
+      }
+    }
+
+    function createTab(initialUrl = HOME_URL) {
+      const id = nextTabId++;
+      const tabEl = document.createElement('div');
+      tabEl.className = 'tab';
+      tabEl.innerHTML = `<span class="tab-title">新标签页</span><button class="tab-close" title="关闭">×</button>`;
+      const titleEl = tabEl.querySelector('.tab-title');
+      const closeEl = tabEl.querySelector('.tab-close');
+
+      tabEl.addEventListener('click', (e) => {
+        if (e.target !== closeEl) activateTab(id);
+      });
+      closeEl.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeTab(id);
+      });
+      tabBar.insertBefore(tabEl, newTabBtn);
+
+      const webview = document.createElement('webview');
+      webview.setAttribute('partition', 'persist:zeronet');
+      webview.setAttribute('allowpopups', '');
+      webview.src = normalizeUrl(initialUrl);
+      viewport.appendChild(webview);
+
+      const tab = { id, tabEl, titleEl, webview, url: webview.src, loading: false };
+      tabs.set(id, tab);
+
+      webview.addEventListener('did-start-loading', () => {
+        tab.loading = true;
+        if (activeTabId === id) updateNavState();
+      });
+      webview.addEventListener('did-stop-loading', () => {
+        tab.loading = false;
+        if (activeTabId === id) updateNavState();
+      });
+      webview.addEventListener('page-title-updated', (e) => {
+        titleEl.textContent = e.title || tab.url;
+      });
+      webview.addEventListener('did-navigate', (e) => {
+        tab.url = e.url;
+        if (activeTabId === id) updateNavState();
+      });
+      webview.addEventListener('did-navigate-in-page', (e) => {
+        tab.url = e.url;
+        if (activeTabId === id) updateNavState();
+      });
+
+      activateTab(id);
+      return tab;
+    }
+
+    function navigateActive() {
+      const tab = tabs.get(activeTabId);
+      if (!tab) return;
+      const target = normalizeUrl(urlInput.value);
+      tab.url = target;
+      tab.webview.loadURL(target);
+      updateNavState();
+    }
+
+    newTabBtn.addEventListener('click', () => createTab(HOME_URL));
+    goBtn.addEventListener('click', navigateActive);
+    urlInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') navigateActive(); });
+    backBtn.addEventListener('click', () => tabs.get(activeTabId)?.webview.goBack());
+    forwardBtn.addEventListener('click', () => tabs.get(activeTabId)?.webview.goForward());
+    homeBtn.addEventListener('click', () => {
+      const tab = tabs.get(activeTabId);
+      if (tab) tab.webview.loadURL(HOME_URL);
     });
+    reloadBtn.addEventListener('click', () => {
+      const tab = tabs.get(activeTabId);
+      if (!tab) return;
+      if (tab.loading) tab.webview.stop();
+      else tab.webview.reload();
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 't') {
+        e.preventDefault();
+        createTab(HOME_URL);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'w') {
+        e.preventDefault();
+        if (activeTabId != null) closeTab(activeTabId);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        urlInput.focus();
+        urlInput.select();
+      }
+    });
+
+    function applyStatus(st) {
+      statusPill.className = 'status-pill ' + (st.state || '');
+      statusText.textContent = st.message || '未知状态';
+    }
+
+    if (window.zeronetBrowser) {
+      window.zeronetBrowser.getInitialStatus().then(applyStatus);
+      window.zeronetBrowser.onBridgeStatus(applyStatus);
+      window.zeronetBrowser.onOpenNewTab((url) => createTab(url));
+      statusPill.addEventListener('click', () => window.zeronetBrowser.restartBridge());
+    }
+
+    createTab(HOME_URL);
   </script>
 </body>
 </html>

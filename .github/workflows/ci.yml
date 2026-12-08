@@ -1,4 +1,4 @@
-name: Build & Verify USB-ZeroNet-Bridge v2.0
+name: Build & Verify USB-ZeroNet-Bridge v2.1
 
 on:
   push:
@@ -20,8 +20,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: Verify shared testvectors/wire_frames.json in JS
-        run: node scripts/verify_protocol.mjs
+      - name: Verify shared testvectors/wire_frames.json and JS scripts
+        run: |
+          node scripts/verify_protocol.mjs
+          node --check scripts/probe_aoa_http.mjs
 
   build-rust-linux:
     name: T1+T2+T3 Rust Linux + E2E Gate
@@ -71,6 +73,37 @@ jobs:
           name: rust-windows-x86_64
           path: target/release/pc-bridge.exe
 
+  build-desktop-windows:
+    name: Package ZeroNet Desktop Tray + Browser (Windows Setup + Portable)
+    needs: [build-rust-windows]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-windows-x86_64
+          path: pc-isolated-browser/resources/bin
+      - name: Syntax check desktop main.js & preload.js
+        working-directory: pc-isolated-browser
+        run: |
+          node --check main.js
+          node --check preload.js
+      - name: Install dependencies and build Windows Installer + Portable
+        working-directory: pc-isolated-browser
+        run: |
+          npm install
+          npm run build:win
+      - name: Upload Windows Desktop Installer & Portable
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows-x64
+          path: |
+            pc-isolated-browser/dist/ZeroNet-Desktop-Setup-Windows-x64.exe
+            pc-isolated-browser/dist/ZeroNet-Desktop-Portable-Windows-x64.exe
+
   build-android-gateway:
     name: T1+T4 Build & Unit-Test Android Gateway APK
     runs-on: ubuntu-latest
@@ -95,21 +128,9 @@ jobs:
           name: android-gateway-debug-apk
           path: android-gateway/app/build/outputs/apk/debug/*.apk
 
-  check-isolated-browser:
-    name: Verify Electron Isolated Browser
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-      - name: Syntax check main.js
-        working-directory: pc-isolated-browser
-        run: node --check main.js
-
   publish-release:
-    name: Publish Unauthenticated Release Artifacts (APK + pc-bridge)
-    needs: [verify-protocol-js, build-rust-linux, build-rust-windows, build-android-gateway, check-isolated-browser]
+    name: Publish Unauthenticated Release Artifacts (Desktop Setup + Portable + APK + pc-bridge)
+    needs: [verify-protocol-js, build-rust-linux, build-rust-windows, build-desktop-windows, build-android-gateway]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
@@ -122,10 +143,12 @@ jobs:
           cp dist/rust-linux-x86_64/pc-bridge release-assets/pc-bridge-linux-x86_64
           cp dist/rust-windows-x86_64/pc-bridge.exe release-assets/pc-bridge-windows-x86_64.exe
           cp dist/android-gateway-debug-apk/*.apk release-assets/android-gateway-debug.apk
+          cp dist/desktop-windows-x64/ZeroNet-Desktop-Setup-Windows-x64.exe release-assets/
+          cp dist/desktop-windows-x64/ZeroNet-Desktop-Portable-Windows-x64.exe release-assets/
       - name: Publish GitHub Release (latest-ci)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-ci
-          name: "Latest CI Build v2.0.3 (APK + pc-bridge Linux/Windows)"
+          name: "Latest CI Build v2.1.0 (ZeroNet Desktop Setup/Portable + APK + pc-bridge)"
           make_latest: true
           files: release-assets/*

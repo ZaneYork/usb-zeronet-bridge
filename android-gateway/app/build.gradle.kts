@@ -11,8 +11,8 @@ android {
         applicationId = "com.zeronet.bridge"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "2.0.3"
+        versionCode = 9
+        versionName = "2.1.0"
     }
 
     compileOptions {

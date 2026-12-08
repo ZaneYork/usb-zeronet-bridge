@@ -1,12 +1,57 @@
 {
-  "name": "pc-isolated-browser",
-  "version": "0.1.0",
-  "description": "Controlled zero-IP browser routing all HTTP/HTTPS requests over anonymous stdio pipe to pc-host USB AOA",
+  "name": "zeronet-desktop",
+  "version": "2.1.0",
+  "description": "ZeroNet Desktop Tray Daemon + Controlled Isolated Browser (bundled USB AOA pc-bridge)",
   "main": "main.js",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "build:win": "electron-builder --win nsis portable --x64",
+    "build:linux": "electron-builder --linux dir --x64"
   },
   "devDependencies": {
-    "electron": "^31.0.0"
+    "electron": "^31.0.0",
+    "electron-builder": "^24.13.3"
+  },
+  "build": {
+    "appId": "com.zeronet.desktop",
+    "productName": "ZeroNet Desktop",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "index.html",
+      "assets/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/bin",
+        "to": "bin",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "icon": "assets/icon.png",
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "runAfterFinish": true,
+      "artifactName": "ZeroNet-Desktop-Setup-Windows-x64.exe"
+    },
+    "portable": {
+      "artifactName": "ZeroNet-Desktop-Portable-Windows-x64.exe"
+    }
   }
 }

@@ -7,7 +7,7 @@ use std::sync::{
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 use zeronet_proto::{
@@ -25,8 +25,8 @@ pub async fn run_bridge_loop(
     let mut forwards: HashMap<u32, mpsc::Sender<Vec<u8>>> = HashMap::new();
     let (internal_tx, mut internal_rx) = mpsc::channel::<Frame>(256);
     let (stdio_err_tx, mut stdio_err_rx) = mpsc::channel::<HttpProxyResponse>(64);
+    let (stdin_eof_tx, mut stdin_eof_rx) = oneshot::channel::<()>();
 
-    // Never burst missed heartbeats after an outage (v2.0.3 zero-backlog heartbeat)
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(3));
     heartbeat_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -37,6 +37,9 @@ pub async fn run_bridge_loop(
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdin).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                if line.trim().is_empty() {
+                    continue;
+                }
                 match serde_json::from_str::<HttpProxyRequest>(&line) {
                     Ok(req) => {
                         let req_id = req.request_id.clone();
@@ -77,16 +80,23 @@ pub async fn run_bridge_loop(
                     Err(e) => warn!(?e, "invalid HttpProxyRequest JSON on stdin"),
                 }
             }
+            // Signal clean shutdown on stdin EOF so Electron/probe can exit without force-killing WinUSB
+            let _ = stdin_eof_tx.send(());
         });
         Some(tokio::io::stdout())
     } else {
+        // Keep sender alive when not in stdio_bridge mode so stdin_eof_rx never resolves
+        std::mem::forget(stdin_eof_tx);
         None
     };
 
     loop {
         tokio::select! {
+            _ = &mut stdin_eof_rx => {
+                info!("stdio-bridge stdin closed (EOF); exiting cleanly to release USB AOA handle");
+                break;
+            }
             _ = heartbeat_tick.tick() => {
-                // Single-slot flag only when USB is connected; zero backlog during long outages
                 if usb_connected.load(Ordering::Acquire) {
                     heartbeat_pending.store(true, Ordering::Release);
                 }
@@ -193,7 +203,6 @@ pub async fn run_bridge_loop(
                                     }
                                 }
                                 ControlMsg::Heartbeat { .. } => {
-                                    // Coalesce heartbeat reply into single pending slot (never queues bursts)
                                     if usb_connected.load(Ordering::Acquire) {
                                         heartbeat_pending.store(true, Ordering::Release);
                                     }
