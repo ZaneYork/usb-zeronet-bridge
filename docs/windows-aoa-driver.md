@@ -131,6 +131,13 @@ adb kill-server                 # 释放接口
   **先用 adb 把手机侧脚本 push 并后台运行，再 kill-server 交给 pc-bridge**；
 - 反过来，如果先启动 `pc-bridge` 再启动 adb，`pc-bridge` 已经持句柄，一般不受影响。
 
+> ⚠️ **另一个副作用（实测踩到）**：`PID_2D01` 下 `MI_01` 是 ADB 接口，系统里没有任何 INF
+> 登记过它的硬件 ID（厂商 `android_winusb.inf` 只登记 `4EE7` 等）。一旦这个设备节点被重新枚举
+> （例如手工 `pnputil /remove-device` 或驱动重装），Windows 会按兼容 ID
+> `USB\COMPAT_VID_18d1&Class_ff&SubClass_42&Prot_01` 把它绑到内置 `winusb.inf`，
+> 此时 `adb` 就再也认不到它（`adb devices` 为空），只能拔插数据线让手机回到 `4EE7` 普通模式。
+> 也就是说：**不要在 accessory 模式下折腾 ADB 接口的驱动**，需要调试就先拔插回普通模式。
+
 ## 7. 常见问题
 
 | 现象 | 原因 | 处理 |
