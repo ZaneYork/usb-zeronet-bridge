@@ -21,7 +21,12 @@
    powershell -ExecutionPolicy Bypass -File .\install-aoa-winusb.ps1
    ```
 
-3. 包内容：`install-aoa-winusb.ps1`（安装/卸载）、`drivers\{inf,cat,cer}`、`README-OFFLINE.md`、`SHA256SUMS.txt`。
+   安装**不要求手机已经处在 AOA 模式**：脚本会把驱动包注册进系统（`pnputil /add-driver`），
+   设备第一次进入 `18D1:2D01` 时自动绑定。需要「装完即在位」时加 `-RequireDevice`；
+   只想注册时加 `-StageOnly`。
+
+3. 让设备进入 accessory 模式：打开 ZeroNet Gateway 点「刷新…检测 USB 配件」，
+   或 PC 端 `adb kill-server` 后启动 `pc-bridge`（由它完成 AOA 握手把手机切过去）。
 
 同一份 zip 也可以本地生成：`pwsh -File scripts/build-aoa-driver-package.ps1`（产物在 `dist/`）。
 包内文件的校验和、证书指纹与 `signtool verify` 用法见包内 `README-OFFLINE.md`。

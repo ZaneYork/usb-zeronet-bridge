@@ -21,21 +21,34 @@ ZeroNet-AOA-WinUSB-Driver/
 
 ## 安装步骤
 
-1. 手机用数据线接上离线 PC，并让手机进入 accessory 模式
-   （打开 **ZeroNet Gateway**，或让 `pc-bridge` 先完成一次 AOA 握手）。
-2. 解压本包到任意目录（例如 `C:\ZeroNetDriver`）。
-3. **以管理员身份**打开 PowerShell，执行：
+**不需要**让手机先进入 AOA 模式。驱动包可以提前注册到系统，设备第一次进入 accessory 模式时 Windows
+会自动绑定（这就是 INF/CAT 的正常安装语义）。
+
+1. 解压本包到任意目录（例如 `C:\ZeroNetDriver`）。
+2. **以管理员身份**打开 PowerShell，执行：
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\install-aoa-winusb.ps1
    ```
 
-   脚本会依次：检查管理员权限 → 找到 accessory 接口 → 把随包证书导入
-   `LocalMachine\Root` 与 `TrustedPublisher` → `pnputil /add-driver /install` → 复查 PnP 状态。
+   脚本会依次：检查管理员权限 → 找 accessory 接口（找到就顺手校验/安装到位）→ 把随包证书导入
+   `LocalMachine\Root` 与 `TrustedPublisher` → `pnputil /add-driver`（有设备时带 `/install`）→ 复查 PnP。
 
-4. 看到 `[+] 安装成功：Status=OK, ProblemCode=0, Service=WinUSB` 即完成。
-   接着 `adb kill-server`（adb 会抢占该接口），再启动 `pc-bridge`，
-   日志应出现 `USB AOA accessory connected iface=0 ep_in=129 ep_out=1`。
+3. 两种结果都算成功：
+   - 设备在场：`[+] 安装成功：Status=OK, ProblemCode=0, Service=WinUSB`；
+   - 设备不在场：`[+] 驱动包已注册到系统（staged）`，退出码 0，等设备出现自动绑定。
+
+4. 让设备进入 accessory 模式（任选其一）：
+   - 手机插线后打开 **ZeroNet Gateway**，点「刷新 TAILSCALE 状态并检测 USB 配件」；
+   - 或在 PC 端执行 `adb kill-server`，再启动 `pc-bridge`——它会主动完成 AOA 握手，把手机切到
+     `18D1:2D01`，Windows 随即自动绑定本驱动包。
+
+5. 之后 `pc-bridge` 日志应出现 `USB AOA accessory connected iface=0 ep_in=129 ep_out=1`。
+
+### 严格模式
+
+需要「装完立刻就在位」的场景（例如产线自检）可加 `-RequireDevice`：设备不在场时以退出码 2 失败。
+只注册、不碰设备可加 `-StageOnly`。
 
 ## 手动核对
 

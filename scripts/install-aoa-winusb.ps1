@@ -34,6 +34,10 @@
 param(
     [string]$HardwareId = 'USB\VID_18D1&PID_2D01&MI_00',
     [string]$DriverDir,
+    # 只把驱动包注册进系统（不需要设备在场）；设备下次进入 accessory 模式时自动绑定
+    [switch]$StageOnly,
+    # 严格要求设备当前在场且安装后即就绪（否则以 exit 2 / exit 4 失败）
+    [switch]$RequireDevice,
     [switch]$Uninstall
 )
 
@@ -109,36 +113,44 @@ if ($Uninstall) {
     exit 0
 }
 
-# ---- 3. 找设备 ----
-Write-Step "查找 accessory 接口（匹配 ${HardwareId}*）…"
-$devices = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
-    Where-Object { $_.InstanceId -like "$HardwareId*" }
+# ---- 3. 找设备（可选：设备不在 AOA 模式也能先注册驱动包） ----
+$device = $null
+if (-not $StageOnly) {
+    Write-Step "查找 accessory 接口（匹配 ${HardwareId}*）…"
+    $devices = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+        Where-Object { $_.InstanceId -like "$HardwareId*" }
+    if ($devices) { $device = $devices | Select-Object -First 1 }
+}
 
-if (-not $devices) {
-    Write-Err '没有找到 accessory 接口。'
-    Write-Host @'
+if ($StageOnly -or -not $device) {
+    if ($RequireDevice) {
+        Write-Err '没有找到 accessory 接口，且指定了 -RequireDevice。'
+        Write-Host @'
   设备没进入 AOA 模式，常见原因：
     - 手机没插线 / 没运行 ZeroNet Gateway；
-    - pc-bridge 还没完成一次 AOA 握手（它会把手机切换到 accessory 模式）；
-    - 手机处于纯 ADB 模式（VID_18D1 PID_4EE7），需要先让 App 被 USB_ACCESSORY_ATTACHED 拉起。
-  处理后重新运行本脚本。
+    - 手机处于纯 ADB 模式（VID_18D1 PID_4EE7），需要先让 App 被 USB_ACCESSORY_ATTACHED 拉起；
+    - pc-bridge 还没完成一次 AOA 握手（它会主动把手机切到 accessory 模式）。
+  去掉 -RequireDevice 可只注册驱动包（设备出现时自动绑定）。
 '@
-    exit 2
+        exit 2
+    }
+    Write-Warn2 '当前没有 accessory 设备在场 —— 将以「仅注册驱动包」模式继续（不影响后续自动绑定）。'
+} else {
+    Write-Step "目标设备: $($device.InstanceId)"
 }
-
-$device = $devices | Select-Object -First 1
-Write-Step "目标设备: $($device.InstanceId)"
 
 # ---- 4. 已就绪则直接返回 ----
-$problem = (Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue).Data
-$service = (Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName 'DEVPKEY_Device_Service' -ErrorAction SilentlyContinue).Data
-$inf = (Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction SilentlyContinue).Data
-if ($device.Status -eq 'OK' -and $problem -eq 0 -and $service -eq 'WinUSB') {
-    Write-Ok "已就绪：Status=OK, ProblemCode=0, Service=WinUSB, INF=$inf"
-    Write-Ok '无需重复安装。可直接运行 pc-bridge（记得先 adb kill-server）。'
-    exit 0
+if ($device) {
+    $problem = (Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue).Data
+    $service = (Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName 'DEVPKEY_Device_Service' -ErrorAction SilentlyContinue).Data
+    $inf = (Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction SilentlyContinue).Data
+    if ($device.Status -eq 'OK' -and $problem -eq 0 -and $service -eq 'WinUSB') {
+        Write-Ok "已就绪：Status=OK, ProblemCode=0, Service=WinUSB, INF=$inf"
+        Write-Ok '无需重复安装。可直接运行 pc-bridge（记得先 adb kill-server）。'
+        exit 0
+    }
+    Write-Warn2 "当前状态: Status=$($device.Status), ProblemCode=$problem, Service=$service, INF=$inf"
 }
-Write-Warn2 "当前状态: Status=$($device.Status), ProblemCode=$problem, Service=$service, INF=$inf"
 
 # ---- 5. 信任随包证书 ----
 $thumbprint = '2E13A445966B4F4F376E2681F13A1FBB885916EC'
@@ -162,15 +174,31 @@ if ($needImport) {
 }
 
 # ---- 6. 安装驱动 ----
-Write-Step '安装 WinUSB INF（pnputil /add-driver /install）…'
-$addOut = (& pnputil /add-driver $infPath /install) 2>&1
+if ($device) {
+    Write-Step '安装 WinUSB INF（pnputil /add-driver /install）…'
+    $addOut = (& pnputil /add-driver $infPath /install) 2>&1
+} else {
+    Write-Step '注册 WinUSB 驱动包（pnputil /add-driver，设备出现时自动绑定）…'
+    $addOut = (& pnputil /add-driver $infPath) 2>&1
+}
 $addOut | ForEach-Object { Write-Host "    $_" }
 
 # ---- 7. 复查 ----
 Start-Sleep -Seconds 2
 $device = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
     Where-Object { $_.InstanceId -like "$HardwareId*" } | Select-Object -First 1
-if (-not $device) { Write-Err '设备在安装过程中消失（被拔出或退出 accessory 模式）。'; exit 3 }
+
+if (-not $device) {
+    Write-Ok '驱动包已注册到系统（staged）。'
+    Write-Ok '设备首次进入 accessory 模式（VID_18D1&PID_2D01）时会自动绑定 WinUSB，无需再跑本脚本。'
+    Write-Host @'
+  触发 accessory 模式的方式（任选其一）：
+    - 手机插线后打开 ZeroNet Gateway，点「刷新 TAILSCALE 状态并检测 USB 配件」；
+    - 或在 PC 端先 adb kill-server，再启动 pc-bridge，由它完成 AOA 握手把手机切过去。
+'@
+    if ($RequireDevice) { Write-Err '指定了 -RequireDevice：设备当前不在场。'; exit 3 }
+    exit 0
+}
 
 $problem = (Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue).Data
 $service = (Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName 'DEVPKEY_Device_Service' -ErrorAction SilentlyContinue).Data
