@@ -53,18 +53,20 @@ data class WireFrame(
         const val MAX_PAYLOAD_LEN: Int = 16 * 1024 * 1024
 
         const val STREAM_CONTROL: Byte = 0x01
-        const val STREAM_REMOTE_DESKTOP: Byte = 0x02
-        const val STREAM_PTY: Byte = 0x03
+        const val STREAM_TCP_FORWARD: Byte = 0x02
         const val STREAM_HTTP_PROXY: Byte = 0x04
-        const val STREAM_TUNNEL: Byte = 0x05
 
-        fun isValidStreamType(st: Byte): Boolean = st in STREAM_CONTROL..STREAM_TUNNEL
+        const val FLAG_SYN: Byte = 0x01
+        const val FLAG_ACK: Byte = 0x02
+        const val FLAG_FIN: Byte = 0x04
+
+        fun isValidStreamType(st: Byte): Boolean =
+            st == STREAM_CONTROL || st == STREAM_TCP_FORWARD || st == STREAM_HTTP_PROXY
     }
 }
 
 /**
  * O(n) sliding-buffer frame decoder with magic resynchronization and strict length bounds.
- * Rejects negative lengths, >16 MiB lengths, and unknown stream types without OOM or deadlock.
  */
 class WireFrameDecoder(initialCapacity: Int = 65536) {
     private var buf = ByteArray(initialCapacity)
@@ -78,7 +80,6 @@ class WireFrameDecoder(initialCapacity: Int = 65536) {
 
         val frames = mutableListOf<WireFrame>()
         while (true) {
-            // Resync to magic bytes 0x5A 0x4E
             var magicIdx = -1
             var i = readPos
             while (i + 1 < writePos) {
@@ -89,7 +90,6 @@ class WireFrameDecoder(initialCapacity: Int = 65536) {
                 i++
             }
             if (magicIdx == -1) {
-                // Keep trailing 0x5A if present
                 readPos = if (writePos > readPos && buf[writePos - 1] == WireFrame.MAGIC_0) {
                     writePos - 1
                 } else {
@@ -105,7 +105,6 @@ class WireFrameDecoder(initialCapacity: Int = 65536) {
             val streamType = buf[readPos + 6]
             val payloadLen = ByteBuffer.wrap(buf, readPos + 8, 4).order(ByteOrder.BIG_ENDIAN).int
             if (!WireFrame.isValidStreamType(streamType) || payloadLen < 0 || payloadLen > WireFrame.MAX_PAYLOAD_LEN) {
-                // Consume bad magic and resync on next iteration
                 readPos += 2
                 continue
             }

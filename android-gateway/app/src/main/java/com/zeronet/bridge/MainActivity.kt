@@ -10,7 +10,6 @@ import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
 import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
@@ -19,9 +18,7 @@ import androidx.core.content.ContextCompat
 class MainActivity : AppCompatActivity() {
     private val actionUsbPerm = "com.zeronet.bridge.USB_PERMISSION"
     private lateinit var statusText: TextView
-    private lateinit var relayInput: EditText
-    private lateinit var deviceInput: EditText
-    private lateinit var tokenInput: EditText
+    private lateinit var portMapText: TextView
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -35,7 +32,7 @@ class MainActivity : AppCompatActivity() {
                 if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) && acc != null) {
                     startBridge(acc)
                 } else {
-                    statusText.text = "USB 配件授权被拒绝，请重新点击连接并在弹窗中允许。"
+                    statusText.text = "USB 配件授权被拒绝，请重新点击检测并在弹窗中允许。"
                 }
             }
         }
@@ -47,27 +44,17 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 48, 48, 48)
         }
-        statusText = TextView(this).apply { text = "正在检测 USB AOA 配件..." }
-        relayInput = EditText(this).apply {
-            hint = "中继地址 (wss://...)"
-            setText("wss://relay.example.com:8443")
-        }
-        deviceInput = EditText(this).apply {
-            hint = "设备 ID"
-            setText("offline-pc-01")
-        }
-        tokenInput = EditText(this).apply {
-            hint = "中继鉴权令牌 (Auth Token)"
-            setText("")
-        }
+        statusText = TextView(this).apply { text = "正在检测 Tailscale 与 USB AOA 配件..." }
+        portMapText = TextView(this).apply { setPadding(0, 24, 0, 24) }
         val btn = Button(this).apply {
-            text = "检测 USB 配件并启动网关"
-            setOnClickListener { checkAndAttachAccessory() }
+            text = "刷新 Tailscale 状态并检测 USB 配件"
+            setOnClickListener {
+                refreshTailscaleInfo()
+                checkAndAttachAccessory()
+            }
         }
         layout.addView(statusText)
-        layout.addView(relayInput)
-        layout.addView(deviceInput)
-        layout.addView(tokenInput)
+        layout.addView(portMapText)
         layout.addView(btn)
         setContentView(layout)
 
@@ -77,18 +64,32 @@ class MainActivity : AppCompatActivity() {
             IntentFilter(actionUsbPerm),
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
+        refreshTailscaleInfo()
         checkAndAttachAccessory()
+    }
+
+    private fun refreshTailscaleInfo() {
+        val tsIp = TailscalePortForwarder.findTailscaleAddress()?.hostAddress
+        portMapText.text = if (tsIp != null) {
+            """
+            已检测到 Tailscale IP: $tsIp
+            • 控制本机安卓: $tsIp:21118 (RustDesk) / :8022 (SSH)
+            • 控制离线 PC: $tsIp:31118 (RustDesk) / :32222 (SSH)
+            """.trimIndent()
+        } else {
+            "未检测到 Tailscale 虚拟网卡 (100.64.0.0/10)，请先打开官方 Tailscale App；当前将安全回退至 127.0.0.1。"
+        }
     }
 
     private fun checkAndAttachAccessory() {
         val usbManager = getSystemService(USB_SERVICE) as? UsbManager
         if (usbManager == null) {
-            statusText.text = "当前设备不支持 USB 管理服务（降级模式：仅可配置参数）。"
+            statusText.text = "当前设备不支持 USB 管理服务（降级模式）。"
             return
         }
         val accessory = runCatching { usbManager.accessoryList?.firstOrNull() }.getOrNull()
         if (accessory == null) {
-            statusText.text = "未检测到 USB AOA 配件（若当前为模拟器或未连接数据线属正常现象；请使用真机插线并在 PC 端运行 pc-host）。"
+            statusText.text = "未检测到 USB AOA 配件（模拟器或未插线属正常现象；请使用真机连接离线 PC 并运行 pc-bridge）。"
             return
         }
         if (usbManager.hasPermission(accessory)) {
@@ -101,17 +102,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startBridge(accessory: UsbAccessory) {
-        val token = tokenInput.text.toString().trim()
-        if (token.length < 8) {
-            statusText.text = "请先填写至少 8 位的中继鉴权令牌（Auth Token）。"
-            return
-        }
-        statusText.text = "已授权 USB AOA，正在启动网桥服务..."
+        statusText.text = "已授权 USB AOA，正在启动 Tailscale 分流网桥..."
         val svc = Intent(this, BridgeService::class.java).apply {
             putExtra(UsbManager.EXTRA_ACCESSORY, accessory)
-            putExtra("relay_url", relayInput.text.toString().trim())
-            putExtra("device_id", deviceInput.text.toString().trim())
-            putExtra("auth_token", token)
         }
         startForegroundService(svc)
     }

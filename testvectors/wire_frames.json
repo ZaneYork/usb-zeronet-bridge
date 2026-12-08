@@ -1,10 +1,10 @@
 {
-  "description": "Canonical cross-language wire frame test vectors shared by Rust (cargo test), Kotlin (gradle test), and JS (verify_protocol.mjs)",
+  "description": "Canonical cross-language v2.0 wire frame test vectors shared by Rust (cargo test), Kotlin (gradle test), and JS (verify_protocol.mjs)",
   "magic_hex": "5a4e",
   "max_payload_len": 16777216,
   "valid_frames": [
     {
-      "name": "control_hello_syn",
+      "name": "control_heartbeat",
       "channel_id": 0,
       "stream_type": 1,
       "flags": 1,
@@ -12,12 +12,12 @@
       "wire_hex": "5a4e0000000001010000002a7b2274797065223a22486561727462656174222c2274735f6d73223a313730303030303030303030307d"
     },
     {
-      "name": "pty_echo_encrypted_flag",
-      "channel_id": 2,
-      "stream_type": 3,
-      "flags": 8,
-      "payload_utf8": "uname -a\n",
-      "wire_hex": "5a4e00000002030800000009756e616d65202d610a"
+      "name": "tcp_forward_rustdesk_payload",
+      "channel_id": 7,
+      "stream_type": 2,
+      "flags": 0,
+      "payload_utf8": "SSH-2.0-OpenSSH\r\n",
+      "wire_hex": "5a4e000000070200000000115353482d322e302d4f70656e5353480d0a"
     },
     {
       "name": "http_proxy_req",
@@ -29,12 +29,12 @@
     }
   ],
   "resync_after_garbage": {
-    "description": "Leading garbage bytes followed by a valid Control frame; decoders must skip garbage and decode the valid frame",
+    "description": "Leading garbage bytes followed by a valid TcpForward frame; decoders must skip garbage and decode the valid frame",
     "garbage_prefix_hex": "deadbeef00ff",
-    "expected_channel_id": 2,
-    "expected_stream_type": 3,
-    "expected_payload_utf8": "uname -a\n",
-    "wire_hex": "deadbeef00ff5a4e00000002030800000009756e616d65202d610a"
+    "expected_channel_id": 7,
+    "expected_stream_type": 2,
+    "expected_payload_utf8": "SSH-2.0-OpenSSH\r\n",
+    "wire_hex": "deadbeef00ff5a4e000000070200000000115353482d322e302d4f70656e5353480d0a"
   },
   "invalid_frames": [
     {
@@ -43,11 +43,11 @@
     },
     {
       "name": "payload_exceeds_16mib",
-      "wire_hex": "5a4e00000001030001000001"
+      "wire_hex": "5a4e00000001020001000001"
     },
     {
       "name": "negative_signed_i32_len",
-      "wire_hex": "5a4e000000010300ffffffff"
+      "wire_hex": "5a4e000000010200ffffffff"
     }
   ]
 }

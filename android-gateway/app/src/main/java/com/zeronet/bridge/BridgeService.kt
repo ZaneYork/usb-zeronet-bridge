@@ -18,14 +18,11 @@ import kotlinx.coroutines.launch
 class BridgeService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var usbTransport: UsbAoaTransport? = null
-    private var relayClient: RelayClient? = null
+    private var forwarder: TailscalePortForwarder? = null
     private val httpExecutor = HttpProxyExecutor()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundNotification()
-        val relayUrl = intent?.getStringExtra("relay_url") ?: "ws://127.0.0.1:8443"
-        val deviceId = intent?.getStringExtra("device_id") ?: "offline-pc-01"
-        val authToken = intent?.getStringExtra("auth_token") ?: ""
         val accessory: UsbAccessory? = if (Build.VERSION.SDK_INT >= 33) {
             intent?.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory::class.java)
         } else {
@@ -38,16 +35,15 @@ class BridgeService : Service() {
             val transport = UsbAoaTransport(usbManager, accessory)
             if (transport.open()) {
                 usbTransport = transport
-                val inboundDecoder = WireFrameDecoder()
-                relayClient = RelayClient(relayUrl, deviceId, authToken) { raw ->
-                    for (frame in inboundDecoder.feed(raw)) {
-                        transport.writeFrame(frame)
-                    }
-                }.also { it.connect() }
+                val fwd = TailscalePortForwarder(scope) { frame -> transport.writeFrame(frame) }
+                fwd.start(rustdeskPort = 31118, sshPort = 32222)
+                forwarder = fwd
 
                 scope.launch {
                     transport.readLoop { frame ->
                         when (frame.streamType) {
+                            WireFrame.STREAM_CONTROL -> fwd.onControlMessage(frame.payload)
+                            WireFrame.STREAM_TCP_FORWARD -> fwd.onUsbForwardData(frame.channelId, frame.payload)
                             WireFrame.STREAM_HTTP_PROXY -> {
                                 scope.launch {
                                     val respBytes = httpExecutor.execute(frame.payload)
@@ -55,9 +51,6 @@ class BridgeService : Service() {
                                         WireFrame(frame.channelId, WireFrame.STREAM_HTTP_PROXY, 0, respBytes)
                                     )
                                 }
-                            }
-                            else -> {
-                                relayClient?.sendFrame(frame.encode())
                             }
                         }
                     }
@@ -71,20 +64,20 @@ class BridgeService : Service() {
         val channelId = "zeronet_bridge"
         val mgr = getSystemService(NotificationManager::class.java)
         mgr.createNotificationChannel(
-            NotificationChannel(channelId, "ZeroNet USB Gateway", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(channelId, "ZeroNet Tailscale USB Bridge", NotificationManager.IMPORTANCE_LOW)
         )
         val notif = Notification.Builder(this, channelId)
-            .setContentTitle("ZeroNet USB Gateway")
-            .setContentText("USB 点对点隔离网桥运行中")
+            .setContentTitle("ZeroNet USB Bridge v2.0")
+            .setContentText("Tailscale 分流网桥运行中 (PC: 31118/32222)")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .build()
         startForeground(1, notif)
     }
 
     override fun onDestroy() {
+        forwarder?.stop()
         scope.cancel()
         usbTransport?.close()
-        relayClient?.close()
         super.onDestroy()
     }
 

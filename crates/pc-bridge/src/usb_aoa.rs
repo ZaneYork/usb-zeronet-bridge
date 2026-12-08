@@ -1,24 +1,22 @@
 use anyhow::{anyhow, Context, Result};
-use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use bytes::BytesMut;
-use futures_util::{SinkExt, StreamExt};
 use rusb::{Context as UsbContext, DeviceHandle, Direction, TransferType, UsbContext as _};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, error, info, warn};
 use zeronet_proto::{
-    Frame, HttpProxyRequest, HttpProxyResponse, StreamType, AOA_PID_ACCESSORY,
-    AOA_PID_ACCESSORY_ADB, AOA_REQ_GET_PROTOCOL, AOA_REQ_SEND_STRING, AOA_REQ_START,
-    AOA_VID_GOOGLE,
+    Frame, AOA_PID_ACCESSORY, AOA_PID_ACCESSORY_ADB, AOA_REQ_GET_PROTOCOL,
+    AOA_REQ_SEND_STRING, AOA_REQ_START, AOA_VID_GOOGLE,
 };
 
 const AOA_MANUFACTURER: &str = "ZeroNetBridge";
 const AOA_MODEL: &str = "OfflinePC-Gateway";
-const AOA_DESCRIPTION: &str = "Zero-IP Point-to-Point USB Tunnel";
-const AOA_VERSION: &str = "1.0";
-const AOA_URI: &str = "https://github.com/zeronet-bridge/usb-aoa";
-const AOA_SERIAL: &str = "ZN-AOA-0001";
+const AOA_DESCRIPTION: &str = "Zero-NIC USB AOA Bridge";
+const AOA_VERSION: &str = "2.0";
+const AOA_URI: &str = "https://github.com/ZaneYork/usb-zeronet-bridge";
+const AOA_SERIAL: &str = "ZN-AOA-0002";
 
 const BULK_TIMEOUT: Duration = Duration::from_millis(500);
 const READ_BUF_SIZE: usize = 16 * 1024;
@@ -164,7 +162,6 @@ pub async fn spawn_aoa_transport() -> Result<(mpsc::Sender<Frame>, mpsc::Receive
                         match ep.handle.read_bulk(ep.ep_in, &mut tmp, Duration::from_millis(50)) {
                             Ok(n) if n > 0 => {
                                 read_acc.extend_from_slice(&tmp[..n]);
-                                // Resync loop: never wedge on corrupted frame headers
                                 loop {
                                     match Frame::decode(&mut read_acc) {
                                         Ok(Some(frame)) => {
@@ -206,65 +203,24 @@ pub async fn spawn_aoa_transport() -> Result<(mpsc::Sender<Frame>, mpsc::Receive
     Ok((out_tx, in_rx))
 }
 
-/// Hardwareless E2E / CI mock USB AOA transport:
-/// - Simulates the Android gateway over an outbound WS connection to `relay_url`
-/// - Handles `StreamType::HttpProxy` locally (simulating Android OkHttp) without touching relay
-/// - Binds ZERO listening ports on pc-host
+/// Hardwareless CI / dev mock USB transport:
+/// Connects outbound raw TCP to a mock Android USB gateway and streams raw WireFrames.
+/// Binds ZERO listening ports on pc-bridge.
 pub async fn spawn_mock_usb_transport(
-    relay_url: String,
-    device_id: String,
-    auth_token: String,
+    addr: String,
 ) -> Result<(mpsc::Sender<Frame>, mpsc::Receiver<Frame>)> {
     let (out_tx, mut out_rx) = mpsc::channel::<Frame>(256);
     let (in_tx, in_rx) = mpsc::channel::<Frame>(256);
 
-    let (ws_stream, _) = connect_async(&relay_url)
+    let stream = TcpStream::connect(&addr)
         .await
-        .with_context(|| format!("connect mock-usb to relay {relay_url}"))?;
-    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+        .with_context(|| format!("connect --mock-usb to {addr}"))?;
+    let (mut rd, mut wr) = stream.into_split();
 
-    let reg = serde_json::json!({
-        "role": "gateway",
-        "device_id": device_id,
-        "token": auth_token,
-    })
-    .to_string();
-    ws_tx.send(Message::Text(reg)).await?;
-
-    // Expect authentication confirmation text
-    if let Some(Ok(Message::Text(resp))) = ws_rx.next().await {
-        if resp.contains("unauthorized") {
-            anyhow::bail!("mock-usb gateway authentication rejected by relay");
-        }
-    }
-
-    let in_tx_http = in_tx.clone();
     tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
-            if frame.stream_type == StreamType::HttpProxy {
-                // Simulate Android HttpProxyExecutor returning HTTP 200 locally
-                if let Ok(req) = serde_json::from_slice::<HttpProxyRequest>(&frame.payload) {
-                    let body = format!(
-                        "{{\"ok\":true,\"via\":\"mock-android-usb\",\"method\":\"{}\",\"url\":\"{}\"}}",
-                        req.method, req.url
-                    );
-                    let resp = HttpProxyResponse {
-                        request_id: req.request_id,
-                        status: 200,
-                        headers: vec![("content-type".into(), "application/json".into())],
-                        body_b64: B64.encode(body.as_bytes()),
-                        error: None,
-                    };
-                    if let Ok(raw) = serde_json::to_vec(&resp) {
-                        let _ = in_tx_http
-                            .send(Frame::new(frame.channel_id, StreamType::HttpProxy, 0, raw))
-                            .await;
-                    }
-                }
-                continue;
-            }
             if let Ok(raw) = frame.encode() {
-                if ws_tx.send(Message::Binary(raw.to_vec())).await.is_err() {
+                if wr.write_all(&raw).await.is_err() {
                     break;
                 }
             }
@@ -272,21 +228,25 @@ pub async fn spawn_mock_usb_transport(
     });
 
     tokio::spawn(async move {
-        let mut acc = BytesMut::new();
-        while let Some(Ok(msg)) = ws_rx.next().await {
-            if let Message::Binary(data) = msg {
-                acc.extend_from_slice(&data);
-                loop {
-                    match Frame::decode(&mut acc) {
-                        Ok(Some(frame)) => {
-                            if in_tx.send(frame).await.is_err() {
-                                return;
+        let mut acc = BytesMut::with_capacity(READ_BUF_SIZE * 2);
+        let mut tmp = vec![0u8; READ_BUF_SIZE];
+        loop {
+            match rd.read(&mut tmp).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    acc.extend_from_slice(&tmp[..n]);
+                    loop {
+                        match Frame::decode(&mut acc) {
+                            Ok(Some(frame)) => {
+                                if in_tx.send(frame).await.is_err() {
+                                    return;
+                                }
                             }
-                        }
-                        Ok(None) => break,
-                        Err(e) => {
-                            warn!(?e, "mock-usb resyncing frame");
-                            continue;
+                            Ok(None) => break,
+                            Err(e) => {
+                                warn!(?e, "mock-usb resyncing frame");
+                                continue;
+                            }
                         }
                     }
                 }

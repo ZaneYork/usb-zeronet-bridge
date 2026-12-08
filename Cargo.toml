@@ -2,12 +2,11 @@
 resolver = "2"
 members = [
     "crates/proto",
-    "crates/pc-host",
-    "crates/relay-server",
+    "crates/pc-bridge",
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "2.0.0"
 edition = "2021"
 license = "MIT"
 authors = ["USB-ZeroNet-Bridge Contributors"]
@@ -22,11 +21,5 @@ thiserror = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4.5", features = ["derive", "env"] }
-zstd = "0.13"
-chacha20poly1305 = "0.10"
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
-sha2 = "0.10"
 base64 = "0.22"
 hex = "0.4"
-rand = "0.8"

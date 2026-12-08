@@ -9,11 +9,11 @@ let bridgeError = null;
 const pendingRequests = new Map();
 const REQUEST_TIMEOUT_MS = 30000;
 
-function resolveHostBinary() {
-  if (process.env.ZERONET_PC_HOST_BIN) {
-    return process.env.ZERONET_PC_HOST_BIN;
+function resolveBridgeBinary() {
+  if (process.env.ZERONET_PC_BRIDGE_BIN) {
+    return process.env.ZERONET_PC_BRIDGE_BIN;
   }
-  const binName = process.platform === 'win32' ? 'pc-host.exe' : 'pc-host';
+  const binName = process.platform === 'win32' ? 'pc-bridge.exe' : 'pc-bridge';
   return path.resolve(__dirname, '../target/release', binName);
 }
 
@@ -26,7 +26,7 @@ function rejectAllPending(reason) {
 }
 
 function startUsbStdioBridge() {
-  const hostBin = resolveHostBinary();
+  const hostBin = resolveBridgeBinary();
   bridgeError = null;
 
   // Communicate strictly via anonymous stdin/stdout pipes; ZERO host TCP ports!
@@ -35,7 +35,7 @@ function startUsbStdioBridge() {
   });
 
   bridgeProc.on('error', (err) => {
-    bridgeError = `无法启动 pc-host (${hostBin}): ${err.message}`;
+    bridgeError = `无法启动 pc-bridge (${hostBin}): ${err.message}`;
     console.error(bridgeError);
     rejectAllPending(bridgeError);
   });
@@ -56,7 +56,7 @@ function startUsbStdioBridge() {
   });
 
   bridgeProc.on('exit', (code, signal) => {
-    const msg = `pc-host bridge exited (code=${code}, signal=${signal})`;
+    const msg = `pc-bridge exited (code=${code}, signal=${signal})`;
     console.warn(msg);
     bridgeError = msg;
     rejectAllPending(msg);
@@ -146,7 +146,7 @@ app.whenReady().then(() => {
   const win = new BrowserWindow({
     width: 1280,
     height: 820,
-    title: 'ZeroNet 受控隔离浏览器 (USB-AOA 零网络痕迹)',
+    title: 'ZeroNet 受控隔离浏览器 v2.0 (USB-AOA)',
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true

@@ -1,4 +1,4 @@
-name: Build & Verify USB-ZeroNet-Bridge
+name: Build & Verify USB-ZeroNet-Bridge v2.0
 
 on:
   push:
@@ -24,7 +24,7 @@ jobs:
         run: node scripts/verify_protocol.mjs
 
   build-rust-linux:
-    name: T1+T2+T3+T4 Rust Linux + E2E Gate
+    name: T1+T2+T3 Rust Linux + E2E Gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -39,20 +39,18 @@ jobs:
           node-version: '20'
       - name: T1 Run Rust unit + cross-language testvectors tests
         run: cargo test --workspace
-      - name: Build release binaries (pc-host & relay-server)
+      - name: Build release pc-bridge
         run: cargo build --release --workspace
-      - name: T2+T3+T4 Run Linux E2E gate (Zero-Port, Auth, Anti-MITM, Directional E2EE, Anti-Replay, PTY, HTTP 200, Desktop Channel)
+      - name: T2+T3 Run Linux E2E gate (Zero-Port, Whitelist, TcpForward, HTTP 200)
         run: node scripts/e2e_gate.mjs
-      - name: Upload Linux binaries
+      - name: Upload Linux binary
         uses: actions/upload-artifact@v4
         with:
           name: rust-linux-x86_64
-          path: |
-            target/release/pc-host
-            target/release/relay-server
+          path: target/release/pc-bridge
 
   build-rust-windows:
-    name: T1+T2+T3+T4 Rust Windows + E2E Gate
+    name: T1+T2+T3 Rust Windows + E2E Gate
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -63,20 +61,18 @@ jobs:
           node-version: '20'
       - name: T1 Run Rust workspace tests
         run: cargo test --workspace
-      - name: Build release binaries (Win32 GDI capture + SendInput)
+      - name: Build release pc-bridge.exe
         run: cargo build --release --workspace
-      - name: T2+T3+T4 Run Windows E2E gate (netstat Zero-Port, Auth, Anti-MITM, Directional E2EE, Anti-Replay, PTY, HTTP 200, Desktop Channel)
+      - name: T2+T3 Run Windows E2E gate (netstat Zero-Port, Whitelist, TcpForward, HTTP 200)
         run: node scripts/e2e_gate.mjs
-      - name: Upload Windows binaries
+      - name: Upload Windows binary
         uses: actions/upload-artifact@v4
         with:
           name: rust-windows-x86_64
-          path: |
-            target/release/pc-host.exe
-            target/release/relay-server.exe
+          path: target/release/pc-bridge.exe
 
   build-android-gateway:
-    name: T1+T5 Build & Unit-Test Android Gateway APK
+    name: T1+T4 Build & Unit-Test Android Gateway APK
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -84,9 +80,7 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
-      # The delivery zip is unpacked on Windows, where the executable bit is lost;
-      # restore it so ./gradlew does not fail with exit 126 on the runner.
-      - name: Restore executable bit on Gradle wrapper
+      - name: Restore gradlew executable bit (Windows zip compatibility)
         working-directory: android-gateway
         run: chmod +x gradlew
       - name: T1 Run Kotlin WireFrameTest via bundled Gradle Wrapper
@@ -114,7 +108,7 @@ jobs:
         run: node --check main.js
 
   publish-release:
-    name: Publish Unauthenticated Release Artifacts (APK + Binaries)
+    name: Publish Unauthenticated Release Artifacts (APK + pc-bridge)
     needs: [verify-protocol-js, build-rust-linux, build-rust-windows, build-android-gateway, check-isolated-browser]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
@@ -125,15 +119,13 @@ jobs:
       - name: Flatten release assets
         run: |
           mkdir -p release-assets
-          cp dist/rust-linux-x86_64/pc-host release-assets/pc-host-linux-x86_64
-          cp dist/rust-linux-x86_64/relay-server release-assets/relay-server-linux-x86_64
-          cp dist/rust-windows-x86_64/pc-host.exe release-assets/pc-host-windows-x86_64.exe
-          cp dist/rust-windows-x86_64/relay-server.exe release-assets/relay-server-windows-x86_64.exe
+          cp dist/rust-linux-x86_64/pc-bridge release-assets/pc-bridge-linux-x86_64
+          cp dist/rust-windows-x86_64/pc-bridge.exe release-assets/pc-bridge-windows-x86_64.exe
           cp dist/android-gateway-debug-apk/*.apk release-assets/android-gateway-debug.apk
       - name: Publish GitHub Release (latest-ci)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-ci
-          name: "Latest CI Build v0.2.1 (APK + Linux/Windows Binaries)"
+          name: "Latest CI Build v2.0.0 (APK + pc-bridge Linux/Windows)"
           make_latest: true
           files: release-assets/*

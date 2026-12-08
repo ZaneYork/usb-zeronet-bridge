@@ -10,6 +10,7 @@ const tv = JSON.parse(fs.readFileSync(tvPath, 'utf8'));
 const MAGIC_0 = 0x5A;
 const MAGIC_1 = 0x4E;
 const MAX_PAYLOAD_LEN = 16 * 1024 * 1024;
+const VALID_STREAMS = new Set([0x01, 0x02, 0x04]);
 
 export function encodeFrame(channelId, streamType, flags, payloadBuf) {
   assert.ok(payloadBuf.length <= MAX_PAYLOAD_LEN, 'payload exceeds 16 MiB');
@@ -27,7 +28,6 @@ export function decodeFrames(accBuf) {
   const frames = [];
   let offset = 0;
   while (accBuf.length - offset >= 2) {
-    // Resync to magic 0x5A 0x4E
     let found = -1;
     for (let i = offset; i + 1 < accBuf.length; i++) {
       if (accBuf[i] === MAGIC_0 && accBuf[i + 1] === MAGIC_1) {
@@ -46,8 +46,7 @@ export function decodeFrames(accBuf) {
     const streamType = accBuf[offset + 6];
     const flags = accBuf[offset + 7];
     const len = accBuf.readUInt32BE(offset + 8);
-    if (streamType < 1 || streamType > 5 || len > MAX_PAYLOAD_LEN) {
-      // Consume bad magic and resync
+    if (!VALID_STREAMS.has(streamType) || len > MAX_PAYLOAD_LEN) {
       offset += 2;
       continue;
     }
@@ -59,14 +58,11 @@ export function decodeFrames(accBuf) {
   return { frames, remaining: accBuf.subarray(offset) };
 }
 
-// Run T1 cross-language fixture verification when invoked directly
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  // 1. Valid frames match canonical wire_hex byte-for-byte
   for (const v of tv.valid_frames) {
     const encoded = encodeFrame(v.channel_id, v.stream_type, v.flags, Buffer.from(v.payload_utf8, 'utf8'));
     assert.equal(encoded.toString('hex'), v.wire_hex, `encode mismatch on ${v.name}`);
 
-    // Chunked 7-byte USB bulk reassembly
     let acc = Buffer.alloc(0);
     const out = [];
     for (let i = 0; i < encoded.length; i += 7) {
@@ -82,13 +78,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     assert.equal(out[0].payload.toString('utf8'), v.payload_utf8);
   }
 
-  // 2. Resync after leading garbage
   const gRes = decodeFrames(Buffer.from(tv.resync_after_garbage.wire_hex, 'hex'));
   assert.equal(gRes.frames.length, 1);
   assert.equal(gRes.frames[0].channelId, tv.resync_after_garbage.expected_channel_id);
   assert.equal(gRes.frames[0].payload.toString('utf8'), tv.resync_after_garbage.expected_payload_utf8);
 
-  // 3. Invalid frames followed by valid frame must recover without wedging
   const goodBuf = Buffer.from(tv.valid_frames[0].wire_hex, 'hex');
   for (const inv of tv.invalid_frames) {
     const combined = Buffer.concat([Buffer.from(inv.wire_hex, 'hex'), goodBuf]);
@@ -97,5 +91,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     assert.equal(res.frames[0].channelId, 0);
   }
 
-  console.log('PASS [T1 JS]: Shared testvectors/wire_frames.json verified (encode, chunked decode, resync, invalid recovery).');
+  console.log('PASS [T1 JS]: Shared v2.0 testvectors/wire_frames.json verified.');
 }
