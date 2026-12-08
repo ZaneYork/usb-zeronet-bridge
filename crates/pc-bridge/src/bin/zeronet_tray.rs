@@ -282,10 +282,18 @@ mod win_tray {
             let _ = STATE.set(rt);
 
             let hinstance = GetModuleHandleW(std::ptr::null());
+            let embedded_icon = LoadIconW(hinstance, 1usize as *const u16);
+            let tray_icon = if embedded_icon != 0 {
+                embedded_icon
+            } else {
+                LoadIconW(0, IDI_APPLICATION)
+            };
+
             let class_name = wide("ZeroNetTrayClass");
             let mut wc: WNDCLASSW = std::mem::zeroed();
             wc.lpfnWndProc = Some(wnd_proc);
             wc.hInstance = hinstance;
+            wc.hIcon = tray_icon;
             wc.lpszClassName = class_name.as_ptr();
             RegisterClassW(&wc);
 
@@ -311,7 +319,7 @@ mod win_tray {
             nid.uID = 1;
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_TRAY_ICON;
-            nid.hIcon = LoadIconW(0, IDI_APPLICATION);
+            nid.hIcon = tray_icon;
             let tip = wide("ZeroNet USB 托盘守护 — 左键打开受控 Edge/Chrome，右键菜单");
             let copy_len = tip.len().min(nid.szTip.len() - 1);
             nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
