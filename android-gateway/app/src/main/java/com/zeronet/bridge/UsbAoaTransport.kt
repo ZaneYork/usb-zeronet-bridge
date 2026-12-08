@@ -3,12 +3,17 @@ package com.zeronet.bridge
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.os.ParcelFileDescriptor
+import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.ClosedChannelException
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class WireFrame(
     val channelId: Int,
@@ -163,40 +168,101 @@ class UsbAoaTransport(
     private var pfd: ParcelFileDescriptor? = null
     private var input: FileInputStream? = null
     private var output: FileOutputStream? = null
+    private val closed = AtomicBoolean(false)
 
     fun open(): Boolean {
-        pfd = usbManager.openAccessory(accessory) ?: return false
-        val fd = pfd!!.fileDescriptor
-        input = FileInputStream(fd)
-        output = FileOutputStream(fd)
-        return true
+        return try {
+            val descriptor = usbManager.openAccessory(accessory)
+            if (descriptor == null) {
+                Log.e(TAG, "openAccessory returned null for $accessory")
+                return false
+            }
+            pfd = descriptor
+            val fd = descriptor.fileDescriptor
+            input = FileInputStream(fd)
+            output = FileOutputStream(fd)
+            closed.set(false)
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "openAccessory failed", e)
+            close()
+            false
+        }
     }
 
-    suspend fun readLoop(onFrame: suspend (WireFrame) -> Unit) = withContext(Dispatchers.IO) {
-        val stream = input ?: return@withContext
+    /**
+     * Never throws IOException/EIO out of the coroutine on cable unplug (P1-1 fix).
+     * Always invokes `onDisconnected` cleanly when the stream terminates.
+     */
+    suspend fun readLoop(
+        onFrame: suspend (WireFrame) -> Unit,
+        onDisconnected: (String) -> Unit
+    ) = withContext(Dispatchers.IO) {
+        val stream = input
+        if (stream == null) {
+            onDisconnected("USB input stream not open")
+            return@withContext
+        }
         val decoder = WireFrameDecoder()
         val chunk = ByteArray(16384)
-        while (true) {
-            val n = stream.read(chunk)
-            if (n <= 0) break
-            val frames = decoder.feed(chunk, n)
-            for (frame in frames) {
-                onFrame(frame)
+        var reason = "USB EOF"
+        try {
+            while (!closed.get()) {
+                val n = stream.read(chunk)
+                if (n <= 0) {
+                    reason = "USB 通道已关闭 (EOF)"
+                    break
+                }
+                val frames = decoder.feed(chunk, n)
+                for (frame in frames) {
+                    onFrame(frame)
+                }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ClosedChannelException) {
+            reason = "USB 通道已关闭"
+            Log.w(TAG, "USB readLoop channel closed", e)
+        } catch (e: IOException) {
+            reason = "USB 已断开 (${e.message ?: "EIO"})"
+            Log.w(TAG, "USB readLoop IOException (likely cable unplug)", e)
+        } catch (e: Exception) {
+            reason = "USB 读取异常 (${e.message ?: e.javaClass.simpleName})"
+            Log.e(TAG, "USB readLoop unexpected error", e)
+        } finally {
+            close()
+            onDisconnected(reason)
         }
     }
 
     @Synchronized
-    fun writeFrame(frame: WireFrame) {
-        output?.let {
-            it.write(frame.encode())
-            it.flush()
+    fun writeFrame(frame: WireFrame): Boolean {
+        if (closed.get()) return false
+        val out = output ?: return false
+        return try {
+            out.write(frame.encode())
+            out.flush()
+            true
+        } catch (e: IOException) {
+            Log.e(TAG, "USB writeFrame IOException on ch=${frame.channelId}", e)
+            false
+        } catch (e: Exception) {
+            Log.e(TAG, "USB writeFrame failed on ch=${frame.channelId}", e)
+            false
         }
     }
 
     fun close() {
-        runCatching { input?.close() }
-        runCatching { output?.close() }
-        runCatching { pfd?.close() }
+        if (!closed.compareAndSet(false, true)) return
+        runCatching { input?.close() }.onFailure { Log.w(TAG, "close input failed", it) }
+        runCatching { output?.close() }.onFailure { Log.w(TAG, "close output failed", it) }
+        runCatching { pfd?.close() }.onFailure { Log.w(TAG, "close pfd failed", it) }
+        input = null
+        output = null
+        pfd = null
+    }
+
+    companion object {
+        private const val TAG = "UsbAoaTransport"
     }
 }

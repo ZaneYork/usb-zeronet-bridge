@@ -14,25 +14,39 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.InetSocketAddress
+import java.net.Socket
 
 class MainActivity : AppCompatActivity() {
     private val actionUsbPerm = "com.zeronet.bridge.USB_PERMISSION"
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var statusText: TextView
     private lateinit var portMapText: TextView
+    private lateinit var selfTestText: TextView
 
-    private val usbReceiver = object : BroadcastReceiver() {
+    private val eventReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == actionUsbPerm) {
-                val acc = if (Build.VERSION.SDK_INT >= 33) {
-                    intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY)
+            when (intent.action) {
+                actionUsbPerm -> {
+                    val acc = extractAccessory(intent)
+                    if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) && acc != null) {
+                        startBridge(acc)
+                    } else {
+                        statusText.text = "USB 配件授权被拒绝，请重新点击检测并在弹窗中允许。"
+                    }
                 }
-                if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) && acc != null) {
-                    startBridge(acc)
-                } else {
-                    statusText.text = "USB 配件授权被拒绝，请重新点击检测并在弹窗中允许。"
+                BridgeService.ACTION_STATUS -> {
+                    val status = intent.getStringExtra(BridgeService.EXTRA_STATUS) ?: return
+                    statusText.text = status
+                }
+                UsbManager.ACTION_USB_ACCESSORY_DETACHED -> {
+                    statusText.text = "未检测到 USB AOA 配件（USB 已断开，等待重新插线）"
                 }
             }
         }
@@ -46,26 +60,67 @@ class MainActivity : AppCompatActivity() {
         }
         statusText = TextView(this).apply { text = "正在检测 Tailscale 与 USB AOA 配件..." }
         portMapText = TextView(this).apply { setPadding(0, 24, 0, 24) }
-        val btn = Button(this).apply {
+        val attachBtn = Button(this).apply {
             text = "刷新 Tailscale 状态并检测 USB 配件"
             setOnClickListener {
                 refreshTailscaleInfo()
-                checkAndAttachAccessory()
+                checkAndAttachAccessory(sourceIntent = null, forceRestart = true)
             }
         }
+        val selfTestBtn = Button(this).apply {
+            text = "回程自检 (31118 → PC 21118 → 回包)"
+            setOnClickListener { runReturnPathSelfTest() }
+        }
+        selfTestText = TextView(this).apply {
+            setPadding(0, 20, 0, 0)
+            text = "自检提示：在 PC 端 127.0.0.1:21118 运行 echo/RustDesk 后点击上方按钮验证双程连通。"
+        }
+
         layout.addView(statusText)
         layout.addView(portMapText)
-        layout.addView(btn)
+        layout.addView(attachBtn)
+        layout.addView(selfTestBtn)
+        layout.addView(selfTestText)
         setContentView(layout)
 
-        ContextCompat.registerReceiver(
-            this,
-            usbReceiver,
-            IntentFilter(actionUsbPerm),
-            ContextCompat.RECEIVER_NOT_EXPORTED
-        )
+        val filter = IntentFilter().apply {
+            addAction(actionUsbPerm)
+            addAction(BridgeService.ACTION_STATUS)
+            addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
+        }
+        ContextCompat.registerReceiver(this, eventReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+
         refreshTailscaleInfo()
-        checkAndAttachAccessory()
+        checkAndAttachAccessory(intent, forceRestart = false)
+    }
+
+    /** P0-1 fix: handle USB_ACCESSORY_ATTACHED when MainActivity is already in the back stack */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        refreshTailscaleInfo()
+        checkAndAttachAccessory(intent, forceRestart = true)
+    }
+
+    /** P0-1 fix: idempotent check when returning to foreground */
+    override fun onResume() {
+        super.onResume()
+        refreshTailscaleInfo()
+        if (BridgeService.isRunning) {
+            statusText.text = BridgeService.lastStatus
+        } else {
+            checkAndAttachAccessory(intent, forceRestart = false)
+        }
+    }
+
+    private fun extractAccessory(intent: Intent?): UsbAccessory? {
+        if (intent == null) return null
+        return if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY)
+        }
     }
 
     private fun refreshTailscaleInfo() {
@@ -77,19 +132,26 @@ class MainActivity : AppCompatActivity() {
             • 控制离线 PC: $tsIp:31118 (RustDesk) / :32222 (SSH)
             """.trimIndent()
         } else {
-            "未检测到 Tailscale 虚拟网卡 (100.64.0.0/10)，请先打开官方 Tailscale App；当前将安全回退至 127.0.0.1。"
+            "未检测到 Tailscale 虚拟网卡 (100.64.0.0/10)，请先打开官方 Tailscale App；当前监听地址回退至 127.0.0.1。"
         }
     }
 
-    private fun checkAndAttachAccessory() {
+    private fun checkAndAttachAccessory(sourceIntent: Intent?, forceRestart: Boolean) {
         val usbManager = getSystemService(USB_SERVICE) as? UsbManager
         if (usbManager == null) {
             statusText.text = "当前设备不支持 USB 管理服务（降级模式）。"
             return
         }
-        val accessory = runCatching { usbManager.accessoryList?.firstOrNull() }.getOrNull()
+        val accessory = extractAccessory(sourceIntent)
+            ?: runCatching { usbManager.accessoryList?.firstOrNull() }.getOrNull()
         if (accessory == null) {
-            statusText.text = "未检测到 USB AOA 配件（模拟器或未插线属正常现象；请使用真机连接离线 PC 并运行 pc-bridge）。"
+            if (!BridgeService.isRunning) {
+                statusText.text = "未检测到 USB AOA 配件（模拟器或未插线属正常现象；请使用真机连接离线 PC 并运行 pc-bridge）。"
+            }
+            return
+        }
+        if (BridgeService.isRunning && !forceRestart) {
+            statusText.text = BridgeService.lastStatus
             return
         }
         if (usbManager.hasPermission(accessory)) {
@@ -109,8 +171,42 @@ class MainActivity : AppCompatActivity() {
         startForegroundService(svc)
     }
 
+    /** G5 built-in return-path self-test: connects to local 31118 -> USB -> PC 21118 -> reads return bytes */
+    private fun runReturnPathSelfTest() {
+        val host = BridgeService.boundHost
+        selfTestText.text = "正在执行回程自检 ($host:31118)..."
+        uiScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                val startMs = System.currentTimeMillis()
+                try {
+                    Socket().use { sock ->
+                        sock.connect(InetSocketAddress(host, 31118), 3000)
+                        sock.soTimeout = 3000
+                        val probe = "ZERONET_SELF_TEST_PING\n".toByteArray(Charsets.UTF_8)
+                        sock.getOutputStream().write(probe)
+                        sock.getOutputStream().flush()
+
+                        val buf = ByteArray(1024)
+                        val n = sock.getInputStream().read(buf)
+                        val elapsed = System.currentTimeMillis() - startMs
+                        if (n > 0) {
+                            val preview = String(buf, 0, n, Charsets.UTF_8).trim().take(80)
+                            "回程自检通过！收到 PC 回包 ($n 字节, ${elapsed}ms): $preview"
+                        } else {
+                            "回程自检失败：连接已建立但对端立即关闭（PC 侧 127.0.0.1:21118 可能未启动服务）"
+                        }
+                    }
+                } catch (e: Exception) {
+                    "回程自检失败：${e.javaClass.simpleName}: ${e.message}"
+                }
+            }
+            selfTestText.text = result
+        }
+    }
+
     override fun onDestroy() {
-        runCatching { unregisterReceiver(usbReceiver) }
+        uiScope.cancel()
+        runCatching { unregisterReceiver(eventReceiver) }
         super.onDestroy()
     }
 }

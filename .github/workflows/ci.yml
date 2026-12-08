@@ -83,7 +83,7 @@ jobs:
       - name: Restore gradlew executable bit (Windows zip compatibility)
         working-directory: android-gateway
         run: chmod +x gradlew
-      - name: T1 Run Kotlin WireFrameTest via bundled Gradle Wrapper
+      - name: T1+G3 Run Kotlin WireFrame & PortForwarder unit tests
         working-directory: android-gateway
         run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
       - name: Assemble Debug APK via bundled Gradle Wrapper
@@ -126,6 +126,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-ci
-          name: "Latest CI Build v2.0.0 (APK + pc-bridge Linux/Windows)"
+          name: "Latest CI Build v2.0.1 (APK + pc-bridge Linux/Windows)"
           make_latest: true
           files: release-assets/*

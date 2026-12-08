@@ -28,54 +28,109 @@ struct AoaEndpoints {
     ep_out: u8,
 }
 
-fn find_accessory_device(ctx: &UsbContext) -> Result<Option<AoaEndpoints>> {
-    for device in ctx.devices()?.iter() {
-        let desc = device.device_descriptor()?;
-        if desc.vendor_id() == AOA_VID_GOOGLE
-            && (desc.product_id() == AOA_PID_ACCESSORY || desc.product_id() == AOA_PID_ACCESSORY_ADB)
+impl Drop for AoaEndpoints {
+    fn drop(&mut self) {
+        let _ = self.handle.release_interface(self.iface);
+    }
+}
+
+/// Scans USB devices for an AOA accessory without aborting the entire scan if a single device
+/// returns AccessDenied or cannot be opened (P1-3 fix).
+fn find_accessory_device(ctx: &UsbContext) -> Option<AoaEndpoints> {
+    let devices = match ctx.devices() {
+        Ok(d) => d,
+        Err(e) => {
+            warn!(?e, "failed to list USB devices");
+            return None;
+        }
+    };
+
+    for device in devices.iter() {
+        let Ok(desc) = device.device_descriptor() else {
+            continue;
+        };
+        if desc.vendor_id() != AOA_VID_GOOGLE
+            || (desc.product_id() != AOA_PID_ACCESSORY && desc.product_id() != AOA_PID_ACCESSORY_ADB)
         {
-            let handle = device.open().context("open AOA device")?;
-            let config = device.active_config_descriptor()?;
-            for iface in config.interfaces() {
-                for iface_desc in iface.descriptors() {
-                    let mut ep_in = None;
-                    let mut ep_out = None;
-                    for ep in iface_desc.endpoint_descriptors() {
-                        if ep.transfer_type() == TransferType::Bulk {
-                            match ep.direction() {
-                                Direction::In => ep_in = Some(ep.address()),
-                                Direction::Out => ep_out = Some(ep.address()),
-                            }
+            continue;
+        }
+
+        let handle = match device.open() {
+            Ok(h) => h,
+            Err(rusb::Error::Access) => {
+                warn!(
+                    vid = desc.vendor_id(),
+                    pid = desc.product_id(),
+                    "AccessDenied opening AOA device (handle still held by OS/another process or WinUSB re-enumerating); will retry"
+                );
+                continue;
+            }
+            Err(e) => {
+                debug!(?e, "skipping unreadable AOA device");
+                continue;
+            }
+        };
+
+        let Ok(config) = device.active_config_descriptor() else {
+            continue;
+        };
+
+        for iface in config.interfaces() {
+            for iface_desc in iface.descriptors() {
+                let mut ep_in = None;
+                let mut ep_out = None;
+                for ep in iface_desc.endpoint_descriptors() {
+                    if ep.transfer_type() == TransferType::Bulk {
+                        match ep.direction() {
+                            Direction::In => ep_in = Some(ep.address()),
+                            Direction::Out => ep_out = Some(ep.address()),
                         }
                     }
-                    if let (Some(i), Some(o)) = (ep_in, ep_out) {
-                        let iface_num = iface_desc.interface_number();
-                        let _ = handle.detach_kernel_driver(iface_num);
-                        handle.claim_interface(iface_num)?;
-                        return Ok(Some(AoaEndpoints {
-                            handle,
-                            iface: iface_num,
-                            ep_in: i,
-                            ep_out: o,
-                        }));
+                }
+                if let (Some(i), Some(o)) = (ep_in, ep_out) {
+                    let iface_num = iface_desc.interface_number();
+                    let _ = handle.detach_kernel_driver(iface_num);
+                    match handle.claim_interface(iface_num) {
+                        Ok(()) => {
+                            return Some(AoaEndpoints {
+                                handle,
+                                iface: iface_num,
+                                ep_in: i,
+                                ep_out: o,
+                            });
+                        }
+                        Err(rusb::Error::Access) | Err(rusb::Error::Busy) => {
+                            warn!(
+                                iface_num,
+                                "AOA interface busy/access-denied (stale handle or another process); retrying"
+                            );
+                        }
+                        Err(e) => {
+                            debug!(iface_num, ?e, "failed to claim AOA interface");
+                        }
                     }
                 }
             }
         }
     }
-    Ok(None)
+    None
 }
 
-fn try_negotiate_aoa(ctx: &UsbContext) -> Result<bool> {
-    for device in ctx.devices()?.iter() {
-        let desc = device.device_descriptor()?;
+fn try_negotiate_aoa(ctx: &UsbContext) -> bool {
+    let Ok(devices) = ctx.devices() else {
+        return false;
+    };
+    for device in devices.iter() {
+        let Ok(desc) = device.device_descriptor() else {
+            continue;
+        };
         if desc.class_code() == 0x09 {
             continue;
         }
         if desc.vendor_id() == AOA_VID_GOOGLE
             && (desc.product_id() == AOA_PID_ACCESSORY || desc.product_id() == AOA_PID_ACCESSORY_ADB)
         {
-            return Ok(true);
+            return true;
         }
         let Ok(handle) = device.open() else {
             continue;
@@ -92,7 +147,12 @@ fn try_negotiate_aoa(ctx: &UsbContext) -> Result<bool> {
         {
             let version = u16::from_le_bytes(ver_buf);
             if version >= 1 {
-                info!(vid = desc.vendor_id(), pid = desc.product_id(), version, "switching Android device to AOA mode");
+                info!(
+                    vid = desc.vendor_id(),
+                    pid = desc.product_id(),
+                    version,
+                    "switching Android device to AOA mode"
+                );
                 let req_type_out = rusb::request_type(
                     Direction::Out,
                     rusb::RequestType::Vendor,
@@ -106,24 +166,36 @@ fn try_negotiate_aoa(ctx: &UsbContext) -> Result<bool> {
                     AOA_URI,
                     AOA_SERIAL,
                 ];
+                let mut ok = true;
                 for (idx, val) in strings.iter().enumerate() {
                     let mut payload = val.as_bytes().to_vec();
                     payload.push(0);
-                    handle.write_control(
-                        req_type_out,
-                        AOA_REQ_SEND_STRING,
-                        0,
-                        idx as u16,
-                        &payload,
-                        BULK_TIMEOUT,
-                    )?;
+                    if handle
+                        .write_control(
+                            req_type_out,
+                            AOA_REQ_SEND_STRING,
+                            0,
+                            idx as u16,
+                            &payload,
+                            BULK_TIMEOUT,
+                        )
+                        .is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
                 }
-                handle.write_control(req_type_out, AOA_REQ_START, 0, 0, &[], BULK_TIMEOUT)?;
-                return Ok(true);
+                if ok
+                    && handle
+                        .write_control(req_type_out, AOA_REQ_START, 0, 0, &[], BULK_TIMEOUT)
+                        .is_ok()
+                {
+                    return true;
+                }
             }
         }
     }
-    Ok(false)
+    false
 }
 
 pub async fn spawn_aoa_transport() -> Result<(mpsc::Sender<Frame>, mpsc::Receiver<Frame>)> {
@@ -131,28 +203,36 @@ pub async fn spawn_aoa_transport() -> Result<(mpsc::Sender<Frame>, mpsc::Receive
     let (in_tx, in_rx) = mpsc::channel::<Frame>(256);
 
     std::thread::spawn(move || {
-        let ctx = match UsbContext::new() {
-            Ok(c) => c,
-            Err(e) => {
-                error!(?e, "failed to initialize libusb context");
-                return;
-            }
-        };
-
         loop {
+            // Re-create a fresh libusb context per reconnect cycle so Windows/WinUSB
+            // does not retain stale device handles across unplug/replug (P1-3 fix).
+            let ctx = match UsbContext::new() {
+                Ok(c) => c,
+                Err(e) => {
+                    error!(?e, "failed to initialize libusb context; retrying in 1s");
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+            };
+
             match find_accessory_device(&ctx) {
-                Ok(Some(ep)) => {
-                    info!(iface = ep.iface, ep_in = ep.ep_in, ep_out = ep.ep_out, "USB AOA accessory connected");
+                Some(ep) => {
+                    info!(
+                        iface = ep.iface,
+                        ep_in = ep.ep_in,
+                        ep_out = ep.ep_out,
+                        "USB AOA accessory connected"
+                    );
                     let mut read_acc = BytesMut::with_capacity(READ_BUF_SIZE * 2);
                     let mut tmp = vec![0u8; READ_BUF_SIZE];
 
-                    loop {
+                    'connected: loop {
                         while let Ok(frame) = out_rx.try_recv() {
                             match frame.encode() {
                                 Ok(raw) => {
                                     if let Err(e) = write_all_bulk(&ep.handle, ep.ep_out, &raw) {
-                                        warn!(?e, "USB bulk write failed");
-                                        break;
+                                        warn!(?e, "USB bulk write failed; dropping handle for reconnect");
+                                        break 'connected;
                                     }
                                 }
                                 Err(e) => warn!(?e, "frame encode error"),
@@ -180,21 +260,28 @@ pub async fn spawn_aoa_transport() -> Result<(mpsc::Sender<Frame>, mpsc::Receive
                             Ok(_) => {}
                             Err(rusb::Error::Timeout) => {}
                             Err(e) => {
-                                warn!(?e, "USB bulk read disconnected; waiting for reconnect");
-                                break;
+                                warn!(?e, "USB bulk read disconnected; releasing handle for reconnect");
+                                break 'connected;
                             }
                         }
                     }
-                    let _ = ep.handle.release_interface(ep.iface);
+
+                    // Explicitly drop endpoint handle & libusb context before re-enumeration
+                    drop(ep);
+                    drop(ctx);
+                    // Drain any stale queued outbound frames from the old session
+                    while out_rx.try_recv().is_ok() {}
+                    std::thread::sleep(Duration::from_millis(500));
                 }
-                Ok(None) => {
+                None => {
                     debug!("no AOA device yet, attempting negotiation");
-                    let _ = try_negotiate_aoa(&ctx);
-                    std::thread::sleep(Duration::from_secs(1));
-                }
-                Err(e) => {
-                    warn!(?e, "USB scan error");
-                    std::thread::sleep(Duration::from_secs(2));
+                    let switched = try_negotiate_aoa(&ctx);
+                    drop(ctx);
+                    std::thread::sleep(if switched {
+                        Duration::from_millis(600)
+                    } else {
+                        Duration::from_millis(800)
+                    });
                 }
             }
         }
