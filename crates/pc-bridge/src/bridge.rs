@@ -1,3 +1,4 @@
+use crate::connect_proxy::OutboundMap;
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,7 @@ pub async fn run_bridge_loop(
     mut usb_rx: mpsc::Receiver<Frame>,
     usb_connected: Arc<AtomicBool>,
     heartbeat_pending: Arc<AtomicBool>,
+    outbound_map: Option<OutboundMap>,
 ) -> Result<()> {
     let mut forwards: HashMap<u32, mpsc::Sender<Vec<u8>>> = HashMap::new();
     let (internal_tx, mut internal_rx) = mpsc::channel::<Frame>(512);
@@ -73,7 +75,6 @@ pub async fn run_bridge_loop(
                 if trimmed.is_empty() {
                     continue;
                 }
-                // 1. Check v2.2 raw-TLS outbound TCP tunnel commands first
                 if let Ok(cmd) = serde_json::from_str::<StdioOutboundCmd>(trimmed) {
                     match cmd {
                         StdioOutboundCmd::OpenOutbound {
@@ -118,7 +119,6 @@ pub async fn run_bridge_loop(
                     continue;
                 }
 
-                // 2. Legacy HttpProxyRequest (backward compatible with e2e_gate & probe_aoa_http)
                 match serde_json::from_str::<HttpProxyRequest>(trimmed) {
                     Ok(req) => {
                         let req_id = req.request_id.clone();
@@ -274,7 +274,15 @@ pub async fn run_bridge_loop(
                                     }
                                 }
                                 ControlMsg::OutboundAck { channel_id, accepted, error } => {
-                                    if let Some(ref mut out) = stdout_writer {
+                                    if let Some(ref map) = outbound_map {
+                                        if let Ok(mut g) = map.lock() {
+                                            if let Some(peer) = g.get_mut(&channel_id) {
+                                                if let Some(tx) = peer.ack_tx.take() {
+                                                    let _ = tx.send((accepted, error));
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(ref mut out) = stdout_writer {
                                         if let Ok(mut line) = serde_json::to_string(&StdioOutboundEvent::OutboundAck {
                                             channel_id,
                                             accepted,
@@ -289,6 +297,10 @@ pub async fn run_bridge_loop(
                                 ControlMsg::CloseChannel { channel_id } => {
                                     if forwards.remove(&channel_id).is_some() {
                                         info!(channel_id, "closed local forward channel");
+                                    } else if let Some(ref map) = outbound_map {
+                                        if let Ok(mut g) = map.lock() {
+                                            g.remove(&channel_id);
+                                        }
                                     } else if let Some(ref mut out) = stdout_writer {
                                         if let Ok(mut line) = serde_json::to_string(&StdioOutboundEvent::OutboundClose { channel_id }) {
                                             line.push('\n');
@@ -314,7 +326,19 @@ pub async fn run_bridge_loop(
                         }
                     }
                     StreamType::OutboundTcp => {
-                        if let Some(ref mut out) = stdout_writer {
+                        if let Some(ref map) = outbound_map {
+                            let peer_tx = map
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.get(&frame.channel_id).map(|p| p.tx.clone()));
+                            if let Some(tx) = peer_tx {
+                                if tx.send(frame.payload.to_vec()).await.is_err() {
+                                    if let Ok(mut g) = map.lock() {
+                                        g.remove(&frame.channel_id);
+                                    }
+                                }
+                            }
+                        } else if let Some(ref mut out) = stdout_writer {
                             if let Ok(mut line) = serde_json::to_string(&StdioOutboundEvent::OutboundData {
                                 channel_id: frame.channel_id,
                                 data_b64: B64.encode(&frame.payload),
@@ -341,5 +365,10 @@ pub async fn run_bridge_loop(
     }
 
     forwards.clear();
+    if let Some(ref map) = outbound_map {
+        if let Ok(mut g) = map.lock() {
+            g.clear();
+        }
+    }
     Ok(())
 }

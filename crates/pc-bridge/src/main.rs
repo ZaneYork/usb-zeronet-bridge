@@ -1,8 +1,6 @@
-mod bridge;
-mod usb_aoa;
-
 use anyhow::Result;
 use clap::Parser;
+use pc_bridge::{bridge, usb_aoa};
 use std::collections::HashSet;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -11,13 +9,13 @@ use std::sync::{
 use tracing::info;
 
 #[derive(Parser, Debug)]
-#[command(name = "pc-bridge", about = "Lean zero-NIC USB AOA bridge for offline PC (RustDesk/SSH + isolated browser)")]
+#[command(name = "pc-bridge", about = "Lean zero-NIC USB AOA bridge CLI for offline PC")]
 struct Args {
     /// Whitelisted local loopback targets allowed for inbound TcpForward (repeatable)
     #[arg(long = "allow-target", default_values_t = vec!["127.0.0.1:21118".to_string(), "127.0.0.1:22".to_string()])]
     allow_targets: Vec<String>,
 
-    /// Enable anonymous stdin/stdout bridge for the controlled Electron browser
+    /// Enable anonymous stdin/stdout bridge
     #[arg(long)]
     stdio_bridge: bool,
 
@@ -46,7 +44,7 @@ async fn main() -> Result<()> {
         ?allowed,
         stdio_bridge = args.stdio_bridge,
         mock_usb = args.mock_usb.is_some(),
-        "starting pc-bridge v2.0.3 (zero virtual NICs, zero listening host ports)"
+        "starting pc-bridge v2.3.0 (zero virtual NICs, zero listening host ports)"
     );
 
     let (usb_tx, usb_rx, usb_thread) = if let Some(addr) = args.mock_usb {
@@ -70,6 +68,7 @@ async fn main() -> Result<()> {
             usb_rx,
             usb_connected,
             heartbeat_pending,
+            None,
         ) => {
             shutdown.store(true, Ordering::SeqCst);
             if let Some(h) = usb_thread {
