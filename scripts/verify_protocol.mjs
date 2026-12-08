@@ -10,7 +10,7 @@ const tv = JSON.parse(fs.readFileSync(tvPath, 'utf8'));
 const MAGIC_0 = 0x5A;
 const MAGIC_1 = 0x4E;
 const MAX_PAYLOAD_LEN = 16 * 1024 * 1024;
-const VALID_STREAMS = new Set([0x01, 0x02, 0x04]);
+const VALID_STREAMS = new Set([0x01, 0x02, 0x04, 0x05]);
 
 export function encodeFrame(channelId, streamType, flags, payloadBuf) {
   assert.ok(payloadBuf.length <= MAX_PAYLOAD_LEN, 'payload exceeds 16 MiB');
@@ -91,5 +91,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     assert.equal(res.frames[0].channelId, 0);
   }
 
-  console.log('PASS [T1 JS]: Shared v2.0 testvectors/wire_frames.json verified.');
+  console.log('PASS [T1 JS]: Shared v2.2 testvectors/wire_frames.json verified.');
 }

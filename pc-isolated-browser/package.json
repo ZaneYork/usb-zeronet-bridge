@@ -1,7 +1,7 @@
 {
   "name": "zeronet-desktop",
-  "version": "2.1.0",
-  "description": "ZeroNet Desktop Tray Daemon + Controlled Isolated Browser (bundled USB AOA pc-bridge)",
+  "version": "2.2.0",
+  "description": "ZeroNet Desktop Tray Daemon + Native-TLS Isolated Browser (supports system Edge/Chrome + built-in full browser)",
   "main": "main.js",
   "scripts": {
     "start": "electron .",

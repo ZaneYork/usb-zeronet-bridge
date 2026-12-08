@@ -37,6 +37,7 @@ class BridgeService : Service() {
 
     private var usbTransport: UsbAoaTransport? = null
     private var forwarder: TailscalePortForwarder? = null
+    private var outboundTcp: OutboundTcpExecutor? = null
     private var readJob: Job? = null
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
@@ -114,6 +115,7 @@ class BridgeService : Service() {
         )
         val bound = fwd.start(rustdeskPort = 31118, sshPort = 32222)
         forwarder = fwd
+        outboundTcp = OutboundTcpExecutor(scope) { frame -> transport.writeFrame(frame) }
 
         attachTransportToSession(mySessionId, accessory, transport, fwd, bound, isReconnect = false)
         return START_NOT_STICKY
@@ -130,6 +132,7 @@ class BridgeService : Service() {
         usbTransport = transport
         activeAccessory = accessory
         fwd.updateUsbSender { frame -> transport.writeFrame(frame) }
+        outboundTcp?.updateUsbSender { frame -> transport.writeFrame(frame) }
 
         val lastPcActivityElapsed = AtomicLong(SystemClock.elapsedRealtime())
         val pcAlive = AtomicBoolean(true)
@@ -144,7 +147,6 @@ class BridgeService : Service() {
         updateNotification(okMsg)
         publishStatus(running = true, host = bound, status = okMsg)
 
-        // v2.0.3: Zero-burst single-in-flight exponential-backoff heartbeat using monotonic clock
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
             while (isActive && activeSessionId == mySessionId) {
@@ -159,13 +161,11 @@ class BridgeService : Service() {
                     publishStatus(running = true, host = bound, status = warnMsg)
                 }
 
-                // Back off probe cadence when PC is unresponsive (3s -> 6s -> 12s -> 24s -> 30s)
                 if (!pcAlive.get()) {
                     val nextDelay = (probeDelayMs.get() * 2).coerceAtMost(HEARTBEAT_MAX_BACKOFF_MS)
                     probeDelayMs.set(nextDelay)
                 }
 
-                // Single in-flight probe: never pile up heartbeats into kernel USB FIFO
                 if (heartbeatInFlight.compareAndSet(false, true)) {
                     try {
                         val hbPayload = JSONObject()
@@ -199,8 +199,14 @@ class BridgeService : Service() {
                     }
 
                     when (frame.streamType) {
-                        WireFrame.STREAM_CONTROL -> fwd.onControlMessage(frame.payload)
+                        WireFrame.STREAM_CONTROL -> {
+                            val handled = outboundTcp?.onControlMessage(frame.payload) ?: false
+                            if (!handled) {
+                                fwd.onControlMessage(frame.payload)
+                            }
+                        }
                         WireFrame.STREAM_TCP_FORWARD -> fwd.onUsbForwardData(frame.channelId, frame.payload)
+                        WireFrame.STREAM_OUTBOUND_TCP -> outboundTcp?.onOutboundData(frame.channelId, frame.payload)
                         WireFrame.STREAM_HTTP_PROXY -> {
                             scope.launch {
                                 val respBytes = httpExecutor.execute(frame.payload)
@@ -222,10 +228,6 @@ class BridgeService : Service() {
         }
     }
 
-    /**
-     * v2.0.3: On transient USB EIO (unstable cable or PC host restart), keep 31118/32222
-     * ServerSocket listeners alive and attempt exponential-backoff USB accessory reopen.
-     */
     private fun enterReconnectLoop(mySessionId: Long, reason: String) {
         if (activeSessionId != mySessionId) return
         Log.w(TAG, "USB transient disconnect on session #$mySessionId ($reason); keeping listeners alive & reconnecting")
@@ -234,6 +236,7 @@ class BridgeService : Service() {
         heartbeatJob = null
         usbTransport?.close()
         usbTransport = null
+        outboundTcp?.closeAll()
         forwarder?.updateUsbSender { false }
         forwarder?.closeActiveClientSocketsOnly()
 
@@ -283,6 +286,8 @@ class BridgeService : Service() {
         usbTransport = null
         readJob?.cancel()
         readJob = null
+        outboundTcp?.closeAll()
+        outboundTcp = null
         forwarder?.stop()
         forwarder = null
         activeAccessory = null
@@ -318,7 +323,7 @@ class BridgeService : Service() {
             NotificationChannel(channelId, "ZeroNet Tailscale USB Bridge", NotificationManager.IMPORTANCE_LOW)
         )
         return Notification.Builder(this, channelId)
-            .setContentTitle("ZeroNet USB Bridge v2.0.3")
+            .setContentTitle("ZeroNet USB Bridge v2.2.0")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .build()

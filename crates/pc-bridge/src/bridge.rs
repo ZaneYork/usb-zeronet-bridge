@@ -1,4 +1,6 @@
 use anyhow::Result;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -14,6 +16,36 @@ use zeronet_proto::{
     flags, ControlMsg, Frame, HttpProxyRequest, HttpProxyResponse, StreamType, MAX_PAYLOAD_LEN,
 };
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind")]
+enum StdioOutboundCmd {
+    #[serde(rename = "open_outbound")]
+    OpenOutbound {
+        channel_id: u32,
+        host: String,
+        port: u16,
+    },
+    #[serde(rename = "outbound_data")]
+    OutboundData { channel_id: u32, data_b64: String },
+    #[serde(rename = "close_outbound")]
+    CloseOutbound { channel_id: u32 },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind")]
+enum StdioOutboundEvent {
+    #[serde(rename = "outbound_ack")]
+    OutboundAck {
+        channel_id: u32,
+        accepted: bool,
+        error: Option<String>,
+    },
+    #[serde(rename = "outbound_data")]
+    OutboundData { channel_id: u32, data_b64: String },
+    #[serde(rename = "outbound_close")]
+    OutboundClose { channel_id: u32 },
+}
+
 pub async fn run_bridge_loop(
     allowed_targets: HashSet<String>,
     stdio_bridge: bool,
@@ -23,8 +55,8 @@ pub async fn run_bridge_loop(
     heartbeat_pending: Arc<AtomicBool>,
 ) -> Result<()> {
     let mut forwards: HashMap<u32, mpsc::Sender<Vec<u8>>> = HashMap::new();
-    let (internal_tx, mut internal_rx) = mpsc::channel::<Frame>(256);
-    let (stdio_err_tx, mut stdio_err_rx) = mpsc::channel::<HttpProxyResponse>(64);
+    let (internal_tx, mut internal_rx) = mpsc::channel::<Frame>(512);
+    let (stdio_line_tx, mut stdio_line_rx) = mpsc::channel::<String>(512);
     let (stdin_eof_tx, mut stdin_eof_rx) = oneshot::channel::<()>();
 
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(3));
@@ -33,14 +65,61 @@ pub async fn run_bridge_loop(
     let mut stdout_writer = if stdio_bridge {
         let stdin = tokio::io::stdin();
         let tx_clone = internal_tx.clone();
-        let err_tx = stdio_err_tx.clone();
+        let line_tx = stdio_line_tx.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdin).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                if line.trim().is_empty() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
                     continue;
                 }
-                match serde_json::from_str::<HttpProxyRequest>(&line) {
+                // 1. Check v2.2 raw-TLS outbound TCP tunnel commands first
+                if let Ok(cmd) = serde_json::from_str::<StdioOutboundCmd>(trimmed) {
+                    match cmd {
+                        StdioOutboundCmd::OpenOutbound {
+                            channel_id,
+                            host,
+                            port,
+                        } => {
+                            if let Ok(payload) =
+                                serde_json::to_vec(&ControlMsg::OpenOutbound {
+                                    channel_id,
+                                    host,
+                                    port,
+                                })
+                            {
+                                let _ = tx_clone
+                                    .send(Frame::new(0, StreamType::Control, flags::SYN, payload))
+                                    .await;
+                            }
+                        }
+                        StdioOutboundCmd::OutboundData {
+                            channel_id,
+                            data_b64,
+                        } => {
+                            if let Ok(raw) = B64.decode(data_b64.as_bytes()) {
+                                if raw.len() <= MAX_PAYLOAD_LEN {
+                                    let _ = tx_clone
+                                        .send(Frame::new(channel_id, StreamType::OutboundTcp, 0, raw))
+                                        .await;
+                                }
+                            }
+                        }
+                        StdioOutboundCmd::CloseOutbound { channel_id } => {
+                            if let Ok(payload) =
+                                serde_json::to_vec(&ControlMsg::CloseChannel { channel_id })
+                            {
+                                let _ = tx_clone
+                                    .send(Frame::new(0, StreamType::Control, flags::FIN, payload))
+                                    .await;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // 2. Legacy HttpProxyRequest (backward compatible with e2e_gate & probe_aoa_http)
+                match serde_json::from_str::<HttpProxyRequest>(trimmed) {
                     Ok(req) => {
                         let req_id = req.request_id.clone();
                         match serde_json::to_vec(&req) {
@@ -54,38 +133,36 @@ pub async fn run_bridge_loop(
                                 }
                             }
                             Ok(_) => {
-                                let _ = err_tx
-                                    .send(HttpProxyResponse {
-                                        request_id: req_id,
-                                        status: 413,
-                                        headers: vec![],
-                                        body_b64: String::new(),
-                                        error: Some("payload exceeds 16 MiB USB frame limit".into()),
-                                    })
-                                    .await;
+                                if let Ok(s) = serde_json::to_string(&HttpProxyResponse {
+                                    request_id: req_id,
+                                    status: 413,
+                                    headers: vec![],
+                                    body_b64: String::new(),
+                                    error: Some("payload exceeds 16 MiB USB frame limit".into()),
+                                }) {
+                                    let _ = line_tx.send(s).await;
+                                }
                             }
                             Err(e) => {
-                                let _ = err_tx
-                                    .send(HttpProxyResponse {
-                                        request_id: req_id,
-                                        status: 400,
-                                        headers: vec![],
-                                        body_b64: String::new(),
-                                        error: Some(format!("serialize error: {e}")),
-                                    })
-                                    .await;
+                                if let Ok(s) = serde_json::to_string(&HttpProxyResponse {
+                                    request_id: req_id,
+                                    status: 400,
+                                    headers: vec![],
+                                    body_b64: String::new(),
+                                    error: Some(format!("serialize error: {e}")),
+                                }) {
+                                    let _ = line_tx.send(s).await;
+                                }
                             }
                         }
                     }
-                    Err(e) => warn!(?e, "invalid HttpProxyRequest JSON on stdin"),
+                    Err(e) => warn!(?e, "invalid JSON command on stdin"),
                 }
             }
-            // Signal clean shutdown on stdin EOF so Electron/probe can exit without force-killing WinUSB
             let _ = stdin_eof_tx.send(());
         });
         Some(tokio::io::stdout())
     } else {
-        // Keep sender alive when not in stdio_bridge mode so stdin_eof_rx never resolves
         std::mem::forget(stdin_eof_tx);
         None
     };
@@ -112,9 +189,8 @@ pub async fn run_bridge_loop(
                     None => break,
                 }
             }
-            err_resp = stdio_err_rx.recv() => {
-                if let (Some(resp), Some(ref mut out)) = (err_resp, stdout_writer.as_mut()) {
-                    let mut line = serde_json::to_string(&resp)?;
+            out_line = stdio_line_rx.recv() => {
+                if let (Some(mut line), Some(ref mut out)) = (out_line, stdout_writer.as_mut()) {
                     line.push('\n');
                     let _ = out.write_all(line.as_bytes()).await;
                     let _ = out.flush().await;
@@ -197,9 +273,28 @@ pub async fn run_bridge_loop(
                                         }
                                     }
                                 }
+                                ControlMsg::OutboundAck { channel_id, accepted, error } => {
+                                    if let Some(ref mut out) = stdout_writer {
+                                        if let Ok(mut line) = serde_json::to_string(&StdioOutboundEvent::OutboundAck {
+                                            channel_id,
+                                            accepted,
+                                            error,
+                                        }) {
+                                            line.push('\n');
+                                            let _ = out.write_all(line.as_bytes()).await;
+                                            let _ = out.flush().await;
+                                        }
+                                    }
+                                }
                                 ControlMsg::CloseChannel { channel_id } => {
                                     if forwards.remove(&channel_id).is_some() {
                                         info!(channel_id, "closed local forward channel");
+                                    } else if let Some(ref mut out) = stdout_writer {
+                                        if let Ok(mut line) = serde_json::to_string(&StdioOutboundEvent::OutboundClose { channel_id }) {
+                                            line.push('\n');
+                                            let _ = out.write_all(line.as_bytes()).await;
+                                            let _ = out.flush().await;
+                                        }
                                     }
                                 }
                                 ControlMsg::Heartbeat { .. } => {
@@ -207,7 +302,7 @@ pub async fn run_bridge_loop(
                                         heartbeat_pending.store(true, Ordering::Release);
                                     }
                                 }
-                                ControlMsg::ForwardAck { .. } => {}
+                                ControlMsg::ForwardAck { .. } | ControlMsg::OpenOutbound { .. } => {}
                             }
                         }
                     }
@@ -215,6 +310,18 @@ pub async fn run_bridge_loop(
                         if let Some(tx) = forwards.get(&frame.channel_id) {
                             if tx.send(frame.payload.to_vec()).await.is_err() {
                                 forwards.remove(&frame.channel_id);
+                            }
+                        }
+                    }
+                    StreamType::OutboundTcp => {
+                        if let Some(ref mut out) = stdout_writer {
+                            if let Ok(mut line) = serde_json::to_string(&StdioOutboundEvent::OutboundData {
+                                channel_id: frame.channel_id,
+                                data_b64: B64.encode(&frame.payload),
+                            }) {
+                                line.push('\n');
+                                let _ = out.write_all(line.as_bytes()).await;
+                                let _ = out.flush().await;
                             }
                         }
                     }

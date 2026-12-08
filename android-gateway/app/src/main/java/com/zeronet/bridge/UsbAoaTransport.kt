@@ -60,19 +60,20 @@ data class WireFrame(
         const val STREAM_CONTROL: Byte = 0x01
         const val STREAM_TCP_FORWARD: Byte = 0x02
         const val STREAM_HTTP_PROXY: Byte = 0x04
+        const val STREAM_OUTBOUND_TCP: Byte = 0x05
 
         const val FLAG_SYN: Byte = 0x01
         const val FLAG_ACK: Byte = 0x02
         const val FLAG_FIN: Byte = 0x04
 
         fun isValidStreamType(st: Byte): Boolean =
-            st == STREAM_CONTROL || st == STREAM_TCP_FORWARD || st == STREAM_HTTP_PROXY
+            st == STREAM_CONTROL ||
+                st == STREAM_TCP_FORWARD ||
+                st == STREAM_HTTP_PROXY ||
+                st == STREAM_OUTBOUND_TCP
     }
 }
 
-/**
- * O(n) sliding-buffer frame decoder with magic resynchronization and strict length bounds.
- */
 class WireFrameDecoder(initialCapacity: Int = 65536) {
     private var buf = ByteArray(initialCapacity)
     private var readPos = 0
@@ -190,10 +191,6 @@ class UsbAoaTransport(
         }
     }
 
-    /**
-     * Never throws IOException/EIO out of the coroutine on cable unplug.
-     * F-1 fix: if `close()` was intentionally called (e.g. session replacement), does NOT fire `onDisconnected`.
-     */
     suspend fun readLoop(
         onFrame: suspend (WireFrame) -> Unit,
         onDisconnected: (String) -> Unit

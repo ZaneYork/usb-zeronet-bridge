@@ -31,10 +31,13 @@ pub enum ProtoError {
 pub enum StreamType {
     /// Control plane messages on channel_id = 0
     Control = 0x01,
-    /// Bidirectional TCP-over-USB forwarding (RustDesk 127.0.0.1:21118, SSH 127.0.0.1:22, etc.)
+    /// Inbound TCP-over-USB forwarding (Tailscale -> Android -> Offline PC RustDesk/SSH)
     TcpForward = 0x02,
-    /// Isolated browser HTTP-over-USB request/response
+    /// Legacy isolated browser HTTP-over-USB JSON request/response
     HttpProxy = 0x04,
+    /// Outbound raw TCP-over-USB tunnel (Controlled PC Browser CONNECT -> Android Socket -> Internet)
+    /// Preserves native Chromium BoringSSL TLS (JA3/JA4), HTTP/2, WebSockets, and Cookies.
+    OutboundTcp = 0x05,
 }
 
 impl TryFrom<u8> for StreamType {
@@ -44,6 +47,7 @@ impl TryFrom<u8> for StreamType {
             0x01 => Ok(Self::Control),
             0x02 => Ok(Self::TcpForward),
             0x04 => Ok(Self::HttpProxy),
+            0x05 => Ok(Self::OutboundTcp),
             other => Err(ProtoError::UnknownStreamType(other)),
         }
     }
@@ -89,9 +93,6 @@ impl Frame {
         Ok(buf.freeze())
     }
 
-    /// Resyncing frame decoder:
-    /// - Skips leading non-magic garbage bytes.
-    /// - Consumes bad 2-byte magic before returning `Err` on unknown stream_type or >16 MiB length.
     pub fn decode(buf: &mut BytesMut) -> Result<Option<Self>, ProtoError> {
         if let Some(pos) = buf.windows(2).position(|w| w == FRAME_MAGIC) {
             if pos > 0 {
@@ -150,21 +151,30 @@ impl Frame {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ControlMsg {
-    /// Request pc-bridge to open a whitelisted local loopback TCP connection (e.g. "127.0.0.1:21118")
+    /// Android -> PC: open whitelisted local loopback TCP connection (RustDesk/SSH)
     OpenForward { channel_id: u32, target: String },
-    /// Response from pc-bridge indicating whitelist approval & connection status
+    /// PC -> Android: whitelist approval & connection result
     ForwardAck {
         channel_id: u32,
         accepted: bool,
         #[serde(default)]
         error: Option<String>,
     },
-    /// Gracefully close an active forwarded TCP stream
+    /// PC -> Android: open raw outbound internet TCP socket for controlled browser (HTTP CONNECT / native TLS)
+    OpenOutbound { channel_id: u32, host: String, port: u16 },
+    /// Android -> PC: outbound TCP connect result
+    OutboundAck {
+        channel_id: u32,
+        accepted: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// Bidirectional graceful close for any channel_id
     CloseChannel { channel_id: u32 },
     Heartbeat { ts_ms: u64 },
 }
 
-/// HTTP-over-USB proxy messages for the isolated PC browser
+/// Legacy HTTP-over-USB proxy messages
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpProxyRequest {
     pub request_id: String,
@@ -191,7 +201,7 @@ mod tests {
     fn decode_resyncs_after_bad_stream_type() {
         let mut buf = BytesMut::new();
         buf.extend_from_slice(&[0x5A, 0x4E, 0, 0, 0, 1, 0xFF, 0, 0, 0, 0, 0]);
-        let good = Frame::new(7, StreamType::TcpForward, 0, b"ok".to_vec())
+        let good = Frame::new(7, StreamType::OutboundTcp, 0, b"tls-client-hello".to_vec())
             .encode()
             .unwrap();
         buf.extend_from_slice(&good);
@@ -202,6 +212,7 @@ mod tests {
         ));
         let decoded = Frame::decode(&mut buf).unwrap().unwrap();
         assert_eq!(decoded.channel_id, 7);
-        assert_eq!(&decoded.payload[..], b"ok");
+        assert_eq!(decoded.stream_type, StreamType::OutboundTcp);
+        assert_eq!(&decoded.payload[..], b"tls-client-hello");
     }
 }

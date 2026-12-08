@@ -1,5 +1,6 @@
-const { app, BrowserWindow, Tray, Menu, nativeImage, session, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, session, ipcMain, dialog, shell } = require('electron');
 const { spawn } = require('child_process');
+const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -15,21 +16,138 @@ if (!gotLock) {
 let mainWin = null;
 let tray = null;
 let bridgeProc = null;
+let localProxyServer = null;
+let localProxyPort = 0;
 let isQuitting = false;
 let watchdogTimer = null;
 let bridgeStatus = { state: 'starting', message: '正在启动 USB AOA 守护进程...' };
 const recentLogs = [];
 const MAX_LOG_LINES = 120;
-const pendingRequests = new Map();
-const REQUEST_TIMEOUT_MS = 30000;
-const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 const BROWSER_PARTITION = 'persist:zeronet';
 const startHidden = process.argv.includes('--hidden');
+
+// Per-launch random 256-bit proxy credentials (blocks other PC apps from using the ephemeral loopback proxy)
+const PROXY_USER = 'zn_' + crypto.randomBytes(8).toString('hex');
+const PROXY_PASS = crypto.randomBytes(24).toString('hex');
+const EXPECTED_AUTH_HEADER = 'Basic ' + Buffer.from(`${PROXY_USER}:${PROXY_PASS}`).toString('base64');
+
+// Outbound raw-TCP tunnel multiplexing over anonymous stdin/stdout pipe to pc-bridge
+let nextOutboundChannelId = 2000;
+const outboundSockets = new Map(); // channelId -> { socket, onAck }
 
 function appendLog(line) {
   const ts = new Date().toTimeString().slice(0, 8);
   recentLogs.push(`[${ts}] ${line}`);
   if (recentLogs.length > MAX_LOG_LINES) recentLogs.shift();
+}
+
+function getCleanChromeUserAgent() {
+  const base = app.userAgentFallback || '';
+  const cleaned = base
+    .replace(/\s*Electron\/[^\s]+/g, '')
+    .replace(/\s*zeronet-desktop\/[^\s]+/gi, '')
+    .replace(/\s*ZeroNet Desktop\/[^\s]+/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+}
+
+function findSystemBrowser() {
+  const candidates = process.platform === 'win32'
+    ? [
+        { name: 'Microsoft Edge', bin: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe' },
+        { name: 'Microsoft Edge', bin: 'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe' },
+        { name: 'Google Chrome', bin: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' },
+        { name: 'Google Chrome', bin: 'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe' },
+        { name: 'Google Chrome', bin: path.join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe') }
+      ]
+    : [
+        { name: 'Google Chrome', bin: '/usr/bin/google-chrome' },
+        { name: 'Chromium', bin: '/usr/bin/chromium' },
+        { name: 'Chromium', bin: '/usr/bin/chromium-browser' },
+        { name: 'Microsoft Edge', bin: '/usr/bin/microsoft-edge' },
+        { name: 'UOS Browser', bin: '/usr/bin/browser' }
+      ];
+  for (const c of candidates) {
+    if (c.bin && fs.existsSync(c.bin)) return c;
+  }
+  return null;
+}
+
+function ensureProxyAuthExtensionDir() {
+  const extDir = path.join(app.getPath('userData'), 'zeronet-proxy-auth-ext');
+  fs.mkdirSync(extDir, { recursive: true });
+  const manifest = {
+    manifest_version: 3,
+    name: 'ZeroNet USB Tunnel Auth',
+    version: '1.0',
+    permissions: ['webRequest', 'webRequestAuthProvider'],
+    host_permissions: ['<all_urls>'],
+    background: { service_worker: 'bg.js' }
+  };
+  const bgJs = `chrome.webRequest.onAuthRequired.addListener(
+  (details) => {
+    if (details.isProxy && details.challenger && details.challenger.host === '127.0.0.1') {
+      return { authCredentials: { username: ${JSON.stringify(PROXY_USER)}, password: ${JSON.stringify(PROXY_PASS)} } };
+    }
+    return {};
+  },
+  { urls: ['<all_urls>'] },
+  ['blocking']
+);`;
+  fs.writeFileSync(path.join(extDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
+  fs.writeFileSync(path.join(extDir, 'bg.js'), bgJs);
+  return extDir;
+}
+
+function launchControlledSystemBrowser(startUrl) {
+  const found = findSystemBrowser();
+  if (!found) {
+    dialog.showMessageBox({
+      type: 'warning',
+      title: '未检测到 Edge / Chrome',
+      message: '未在本机找到 Microsoft Edge 或 Google Chrome，请使用内置受控浏览器。'
+    });
+    return { ok: false, error: 'not_found' };
+  }
+  if (!localProxyPort) {
+    return { ok: false, error: 'proxy_not_ready' };
+  }
+  const profileDir = path.join(app.getPath('userData'), 'controlled-browser-profile');
+  const extDir = ensureProxyAuthExtensionDir();
+  fs.mkdirSync(profileDir, { recursive: true });
+
+  const args = [
+    `--user-data-dir=${profileDir}`,
+    `--proxy-server=http://127.0.0.1:${localProxyPort}`,
+    '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1',
+    `--load-extension=${extDir}`,
+    '--no-first-run',
+    '--no-default-browser-check'
+  ];
+  if (startUrl && /^https?:\/\//i.test(startUrl)) {
+    args.push(startUrl);
+  }
+  appendLog(`Launching controlled ${found.name} via USB AOA native-TLS tunnel (port ${localProxyPort})`);
+  const child = spawn(found.bin, args, { detached: true, stdio: 'ignore' });
+  child.unref();
+  return { ok: true, name: found.name };
+}
+
+// Persistent Bookmarks & History storage
+function readJsonStore(filename, fallback) {
+  const p = path.join(app.getPath('userData'), filename);
+  try {
+    if (fs.existsSync(p)) return JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch (_) {}
+  return fallback;
+}
+
+function writeJsonStore(filename, data) {
+  const p = path.join(app.getPath('userData'), filename);
+  try {
+    fs.writeFileSync(p, JSON.stringify(data, null, 2), 'utf8');
+  } catch (_) {}
 }
 
 function getTrayIcon(state) {
@@ -47,22 +165,22 @@ function updateTrayUI() {
   tray.setImage(getTrayIcon(bridgeStatus.state));
   tray.setToolTip(`ZeroNet 托盘守护 — ${bridgeStatus.message}`);
 
+  const sysBrowser = findSystemBrowser();
   const autoLaunch = app.isPackaged ? app.getLoginItemSettings().openAtLogin : false;
-  const menu = Menu.buildFromTemplate([
+  const items = [
     { label: `状态: ${bridgeStatus.message}`, enabled: false },
-    { type: 'separator' },
-    {
-      label: '打开受控隔离浏览器',
-      click: () => showBrowserWindow()
-    },
-    {
-      label: '重启 USB AOA 桥接',
-      click: () => startUsbStdioBridge()
-    },
-    {
-      label: '查看最近运行日志',
-      click: () => showLogsDialog()
-    },
+    { type: 'separator' }
+  ];
+  if (sysBrowser) {
+    items.push({
+      label: `打开受控 ${sysBrowser.name}（完整原生浏览器 · 推荐）`,
+      click: () => launchControlledSystemBrowser('https://www.bing.com')
+    });
+  }
+  items.push(
+    { label: '打开内置受控浏览器（含书签/历史/下载）', click: () => showBrowserWindow() },
+    { label: '重启 USB AOA 桥接', click: () => startUsbStdioBridge() },
+    { label: '查看最近运行日志', click: () => showLogsDialog() },
     { type: 'separator' },
     {
       label: '开机自动启动（后台托盘守护）',
@@ -70,10 +188,7 @@ function updateTrayUI() {
       checked: autoLaunch,
       enabled: app.isPackaged,
       click: (item) => {
-        app.setLoginItemSettings({
-          openAtLogin: item.checked,
-          args: ['--hidden']
-        });
+        app.setLoginItemSettings({ openAtLogin: item.checked, args: ['--hidden'] });
         updateTrayUI();
       }
     },
@@ -82,11 +197,14 @@ function updateTrayUI() {
       label: '彻底退出（释放 USB 句柄）',
       click: () => {
         isQuitting = true;
+        if (localProxyServer) {
+          try { localProxyServer.close(); } catch (_) {}
+        }
         stopBridgeGracefully(() => app.quit());
       }
     }
-  ]);
-  tray.setContextMenu(menu);
+  );
+  tray.setContextMenu(Menu.buildFromTemplate(items));
 }
 
 function showLogsDialog() {
@@ -126,12 +244,22 @@ function resolveBridgeBinary() {
   return candidates[0];
 }
 
-function rejectAllPending(reason) {
-  for (const [, p] of pendingRequests) {
-    clearTimeout(p.timer);
-    p.reject(new Error(reason));
+function sendBridgeJson(obj) {
+  if (!bridgeProc || bridgeProc.killed || !bridgeProc.stdin.writable) return false;
+  try {
+    bridgeProc.stdin.write(JSON.stringify(obj) + '\n');
+    return true;
+  } catch (_) {
+    return false;
   }
-  pendingRequests.clear();
+}
+
+function closeAllOutboundSockets() {
+  for (const [chId, entry] of outboundSockets) {
+    if (entry.onAck) entry.onAck(false, 'USB bridge disconnected');
+    try { entry.socket.destroy(); } catch (_) {}
+    outboundSockets.delete(chId);
+  }
 }
 
 function stopBridgeGracefully(onStopped) {
@@ -139,6 +267,7 @@ function stopBridgeGracefully(onStopped) {
     clearTimeout(watchdogTimer);
     watchdogTimer = null;
   }
+  closeAllOutboundSockets();
   if (!bridgeProc || bridgeProc.killed) {
     if (onStopped) onStopped();
     return;
@@ -154,9 +283,7 @@ function stopBridgeGracefully(onStopped) {
   };
 
   proc.once('exit', finish);
-  try {
-    proc.stdin.end();
-  } catch (_) {}
+  try { proc.stdin.end(); } catch (_) {}
 
   setTimeout(() => {
     if (!proc.killed) {
@@ -182,7 +309,6 @@ function startUsbStdioBridge() {
   const hostBin = resolveBridgeBinary();
   broadcastStatus('connecting', `等待 Android USB AOA 连接 (${path.basename(hostBin)})...`);
 
-  // One unified pc-bridge daemon handles BOTH RustDesk/SSH forwarding AND isolated browser HTTP
   const proc = spawn(hostBin, ['--stdio-bridge'], {
     stdio: ['pipe', 'pipe', 'pipe']
   });
@@ -192,19 +318,32 @@ function startUsbStdioBridge() {
     const msg = `无法启动 pc-bridge (${hostBin}): ${err.message}`;
     appendLog(msg);
     broadcastStatus('error', msg);
-    rejectAllPending(msg);
+    closeAllOutboundSockets();
     scheduleWatchdogRestart();
   });
 
   const rlOut = readline.createInterface({ input: proc.stdout });
   rlOut.on('line', (line) => {
     try {
-      const resp = JSON.parse(line);
-      const pending = pendingRequests.get(resp.request_id);
-      if (pending) {
-        clearTimeout(pending.timer);
-        pendingRequests.delete(resp.request_id);
-        pending.resolve(resp);
+      const msg = JSON.parse(line);
+      if (msg.kind === 'outbound_ack') {
+        const entry = outboundSockets.get(msg.channel_id);
+        if (entry && entry.onAck) {
+          const cb = entry.onAck;
+          entry.onAck = null;
+          cb(msg.accepted, msg.error);
+        }
+      } else if (msg.kind === 'outbound_data') {
+        const entry = outboundSockets.get(msg.channel_id);
+        if (entry && entry.socket && !entry.socket.destroyed) {
+          entry.socket.write(Buffer.from(msg.data_b64, 'base64'));
+        }
+      } else if (msg.kind === 'outbound_close') {
+        const entry = outboundSockets.get(msg.channel_id);
+        if (entry) {
+          outboundSockets.delete(msg.channel_id);
+          try { entry.socket.end(); } catch (_) {}
+        }
       }
     } catch (e) {
       appendLog(`Parse stdout error: ${e.message}`);
@@ -215,11 +354,12 @@ function startUsbStdioBridge() {
   rlErr.on('line', (line) => {
     appendLog(line);
     if (line.includes('USB AOA accessory connected')) {
-      broadcastStatus('connected', 'USB AOA 已连接（远控转发 + 隔离上网就绪）');
+      broadcastStatus('connected', 'USB AOA 已连接（远控转发 + 原生 TLS 浏览器隧道就绪）');
     } else if (line.includes('AccessDenied')) {
       broadcastStatus('error', 'USB 接口被占用（AccessDenied），请关闭其他 adb/bridge 或重插线');
     } else if (line.includes('USB bulk read disconnected') || line.includes('USB bulk write failed')) {
       broadcastStatus('connecting', 'USB 已断开，后台自动等待重连...');
+      closeAllOutboundSockets();
     } else if (line.includes('switching Android device to AOA mode')) {
       broadcastStatus('connecting', '正在切换 Android 至 AOA 配件模式...');
     }
@@ -229,7 +369,7 @@ function startUsbStdioBridge() {
     if (bridgeProc === proc) {
       bridgeProc = null;
       const msg = `pc-bridge 已退出 (code=${code}, signal=${signal})`;
-      rejectAllPending(msg);
+      closeAllOutboundSockets();
       if (!isQuitting) {
         broadcastStatus('error', `${msg}，3 秒后自动重启...`);
         scheduleWatchdogRestart();
@@ -238,90 +378,134 @@ function startUsbStdioBridge() {
   });
 }
 
-function forwardHttpOverUsb(reqObj) {
-  return new Promise((resolve, reject) => {
-    if (!bridgeProc || bridgeProc.killed) {
-      return reject(new Error(bridgeStatus.message || 'USB AOA 守护进程未运行'));
+function openOutboundTunnel(host, port, clientSocket, onReady) {
+  const chId = nextOutboundChannelId++;
+  const timer = setTimeout(() => {
+    const entry = outboundSockets.get(chId);
+    if (entry && entry.onAck) {
+      outboundSockets.delete(chId);
+      onReady(false, 'USB tunnel connect timeout');
     }
-    const request_id = crypto.randomUUID();
-    const timer = setTimeout(() => {
-      if (pendingRequests.has(request_id)) {
-        pendingRequests.delete(request_id);
-        reject(new Error(`USB 网页代理超时 (${REQUEST_TIMEOUT_MS / 1000}s)`));
-      }
-    }, REQUEST_TIMEOUT_MS);
+  }, 15000);
 
-    pendingRequests.set(request_id, { resolve, reject, timer });
-    const payload = JSON.stringify({ request_id, ...reqObj }) + '\n';
-    bridgeProc.stdin.write(payload, (err) => {
-      if (err) {
-        clearTimeout(timer);
-        pendingRequests.delete(request_id);
-        reject(err);
+  outboundSockets.set(chId, {
+    socket: clientSocket,
+    onAck: (accepted, err) => {
+      clearTimeout(timer);
+      if (!accepted) {
+        outboundSockets.delete(chId);
+        onReady(false, err || 'connect failed');
+        return;
       }
+      onReady(true, null, chId);
+    }
+  });
+
+  if (!sendBridgeJson({ kind: 'open_outbound', channel_id: chId, host, port })) {
+    clearTimeout(timer);
+    outboundSockets.delete(chId);
+    onReady(false, 'pc-bridge not running');
+  }
+}
+
+function pipeSocketToChannel(clientSocket, chId, initialHead) {
+  if (initialHead && initialHead.length > 0) {
+    sendBridgeJson({ kind: 'outbound_data', channel_id: chId, data_b64: initialHead.toString('base64') });
+  }
+  clientSocket.on('data', (chunk) => {
+    sendBridgeJson({ kind: 'outbound_data', channel_id: chId, data_b64: chunk.toString('base64') });
+  });
+  const cleanup = () => {
+    if (outboundSockets.delete(chId)) {
+      sendBridgeJson({ kind: 'close_outbound', channel_id: chId });
+    }
+  };
+  clientSocket.on('close', cleanup);
+  clientSocket.on('error', cleanup);
+}
+
+/**
+ * Ephemeral 127.0.0.1 HTTP CONNECT proxy enforcing per-launch 256-bit Proxy-Authorization.
+ * Preserves native Chromium BoringSSL TLS (JA3/JA4), HTTP/2, WebSockets, and Cookies.
+ */
+function startLocalConnectProxy() {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      if (req.headers['proxy-authorization'] !== EXPECTED_AUTH_HEADER) {
+        res.writeHead(407, { 'Proxy-Authenticate': 'Basic realm="ZeroNet"' });
+        res.end('Proxy Authentication Required');
+        return;
+      }
+      let targetUrl;
+      try {
+        targetUrl = new URL(req.url);
+      } catch (_) {
+        res.writeHead(400);
+        res.end('Bad Proxy Request');
+        return;
+      }
+      const host = targetUrl.hostname;
+      const port = Number(targetUrl.port || 80);
+      const sock = req.socket;
+
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const bodyBuf = Buffer.concat(chunks);
+        let rawReq = `${req.method} ${targetUrl.pathname}${targetUrl.search} HTTP/1.1\r\n`;
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (k.toLowerCase().startsWith('proxy-')) continue;
+          rawReq += `${k}: ${v}\r\n`;
+        }
+        rawReq += 'Connection: close\r\n\r\n';
+        const initialBuf = Buffer.concat([Buffer.from(rawReq, 'utf8'), bodyBuf]);
+
+        openOutboundTunnel(host, port, sock, (ok, err, chId) => {
+          if (!ok) {
+            res.writeHead(502);
+            res.end(`ZeroNet USB Tunnel Error: ${err}`);
+            return;
+          }
+          pipeSocketToChannel(sock, chId, initialBuf);
+        });
+      });
+    });
+
+    server.on('connect', (req, clientSocket, head) => {
+      if (req.headers['proxy-authorization'] !== EXPECTED_AUTH_HEADER) {
+        clientSocket.write('HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="ZeroNet"\r\n\r\n');
+        clientSocket.end();
+        return;
+      }
+      const [host, portStr] = req.url.split(':');
+      const port = Number(portStr || 443);
+      openOutboundTunnel(host, port, clientSocket, (ok, err, chId) => {
+        if (!ok) {
+          clientSocket.write(`HTTP/1.1 502 Bad Gateway\r\n\r\n${err || ''}`);
+          clientSocket.end();
+          return;
+        }
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        pipeSocketToChannel(clientSocket, chId, head);
+      });
+    });
+
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      localProxyServer = server;
+      localProxyPort = server.address().port;
+      appendLog(`Authenticated ephemeral CONNECT proxy listening on 127.0.0.1:${localProxyPort}`);
+      resolve(localProxyPort);
     });
   });
 }
 
-function registerZeroIpProtocolOnSession(targetSession) {
-  const handler = async (request) => {
-    try {
-      const headers = [];
-      request.headers.forEach((value, key) => headers.push([key, value]));
-
-      let body_b64 = null;
-      if (request.body) {
-        const buf = Buffer.from(await request.arrayBuffer());
-        body_b64 = buf.toString('base64');
-      }
-
-      const resp = await forwardHttpOverUsb({
-        method: request.method,
-        url: request.url,
-        headers,
-        body_b64
-      });
-
-      const respHeaders = new Headers();
-      for (const [k, v] of resp.headers || []) {
-        const lower = k.toLowerCase();
-        if (lower !== 'content-encoding' && lower !== 'transfer-encoding' && lower !== 'content-length') {
-          respHeaders.append(k, v);
-        }
-      }
-
-      if (resp.error && !resp.body_b64) {
-        return new Response(`USB Proxy Error (${resp.status || 502}): ${resp.error}`, {
-          status: resp.status || 502,
-          headers: { 'content-type': 'text/plain; charset=utf-8' }
-        });
-      }
-
-      const status = resp.status || 502;
-      if (NULL_BODY_STATUSES.has(status)) {
-        return new Response(null, { status, headers: respHeaders });
-      }
-      const bodyBuf = resp.body_b64 ? Buffer.from(resp.body_b64, 'base64') : Buffer.alloc(0);
-      return new Response(bodyBuf, { status, headers: respHeaders });
-    } catch (err) {
-      const status = String(err.message).includes('超时') ? 504 : 502;
-      return new Response(`ZeroNet 隔离代理暂不可用: ${err.message}`, {
-        status,
-        headers: { 'content-type': 'text/plain; charset=utf-8' }
-      });
-    }
-  };
-
-  targetSession.protocol.handle('http', handler);
-  targetSession.protocol.handle('https', handler);
-}
-
 function createBrowserWindow() {
   mainWin = new BrowserWindow({
-    width: 1320,
-    height: 860,
-    minWidth: 900,
-    minHeight: 600,
+    width: 1360,
+    height: 880,
+    minWidth: 920,
+    minHeight: 620,
     show: !startHidden,
     icon: path.join(__dirname, 'assets', 'icon.png'),
     title: 'ZeroNet 受控隔离浏览器',
@@ -334,7 +518,6 @@ function createBrowserWindow() {
     }
   });
 
-  // Closing the browser window hides to system tray instead of killing pc-bridge daemon!
   mainWin.on('close', (event) => {
     if (!isQuitting) {
       event.preventDefault();
@@ -358,6 +541,14 @@ app.on('second-instance', () => {
   showBrowserWindow();
 });
 
+// Automatically authenticate Electron's built-in browser against our ephemeral 256-bit proxy
+app.on('login', (event, _webContents, _details, authInfo, callback) => {
+  if (authInfo.isProxy && authInfo.host === '127.0.0.1') {
+    event.preventDefault();
+    callback(PROXY_USER, PROXY_PASS);
+  }
+});
+
 app.on('web-contents-created', (_event, contents) => {
   if (contents.getType() === 'webview') {
     contents.setWindowOpenHandler(({ url }) => {
@@ -374,22 +565,72 @@ ipcMain.handle('bridge:restart', () => {
   startUsbStdioBridge();
   return bridgeStatus;
 });
+ipcMain.handle('browser:system-info', () => findSystemBrowser());
+ipcMain.handle('browser:open-system', (_e, url) => launchControlledSystemBrowser(url));
+ipcMain.handle('data:get-bookmarks', () => readJsonStore('bookmarks.json', [
+  { title: 'Bing 搜索', url: 'https://www.bing.com' },
+  { title: 'GitHub', url: 'https://github.com' },
+  { title: 'Example', url: 'https://example.com' }
+]));
+ipcMain.handle('data:save-bookmarks', (_e, list) => {
+  writeJsonStore('bookmarks.json', list);
+  return true;
+});
+ipcMain.handle('data:get-history', () => readJsonStore('history.json', []));
+ipcMain.handle('data:add-history', (_e, entry) => {
+  const list = readJsonStore('history.json', []);
+  list.unshift({ ...entry, ts: Date.now() });
+  writeJsonStore('history.json', list.slice(0, 500));
+  return true;
+});
+ipcMain.handle('data:clear-history', () => {
+  writeJsonStore('history.json', []);
+  return true;
+});
+ipcMain.handle('browser:open-downloads', () => {
+  shell.openPath(app.getPath('downloads'));
+  return true;
+});
 
-app.whenReady().then(() => {
-  // Enable auto-start at login by default when installed as a packaged Windows app
+app.whenReady().then(async () => {
+  const cleanUA = getCleanChromeUserAgent();
+  app.userAgentFallback = cleanUA;
+
   if (app.isPackaged && !app.getLoginItemSettings().openAtLogin) {
     try {
       app.setLoginItemSettings({ openAtLogin: true, args: ['--hidden'] });
     } catch (_) {}
   }
 
+  await startLocalConnectProxy();
+
+  const browserSession = session.fromPartition(BROWSER_PARTITION);
+  browserSession.setUserAgent(cleanUA);
+  await browserSession.setProxy({
+    proxyRules: `http://127.0.0.1:${localProxyPort}`,
+    proxyBypassRules: '<local>'
+  });
+  browserSession.on('will-download', (_event, item) => {
+    const filename = item.getFilename();
+    const emit = (state) => {
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('browser:download-update', {
+          filename,
+          state,
+          received: item.getReceivedBytes(),
+          total: item.getTotalBytes()
+        });
+      }
+    };
+    item.on('updated', () => emit('progressing'));
+    item.once('done', (_e, state) => emit(state));
+  });
+
   tray = new Tray(getTrayIcon('starting'));
   tray.on('click', () => showBrowserWindow());
   updateTrayUI();
 
   startUsbStdioBridge();
-  registerZeroIpProtocolOnSession(session.defaultSession);
-  registerZeroIpProtocolOnSession(session.fromPartition(BROWSER_PARTITION));
   createBrowserWindow();
 });
 
@@ -398,5 +639,5 @@ app.on('before-quit', () => {
 });
 
 app.on('window-all-closed', () => {
-  // Stay resident in system tray until user explicitly clicks "彻底退出"
+  // Stay resident in system tray until user clicks "彻底退出"
 });
