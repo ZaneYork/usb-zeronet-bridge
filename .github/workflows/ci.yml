@@ -84,6 +84,11 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
+      # The delivery zip is unpacked on Windows, where the executable bit is lost;
+      # restore it so ./gradlew does not fail with exit 126 on the runner.
+      - name: Restore executable bit on Gradle wrapper
+        working-directory: android-gateway
+        run: chmod +x gradlew
       - name: T1 Run Kotlin WireFrameTest via bundled Gradle Wrapper
         working-directory: android-gateway
         run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
