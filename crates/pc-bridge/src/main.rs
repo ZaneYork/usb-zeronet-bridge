@@ -39,24 +39,38 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let allowed: HashSet<String> = args.allow_targets.into_iter().collect();
     let shutdown = Arc::new(AtomicBool::new(false));
+    let usb_connected = Arc::new(AtomicBool::new(false));
+    let heartbeat_pending = Arc::new(AtomicBool::new(false));
 
     info!(
         ?allowed,
         stdio_bridge = args.stdio_bridge,
         mock_usb = args.mock_usb.is_some(),
-        "starting pc-bridge v2.0.2 (zero virtual NICs, zero listening host ports)"
+        "starting pc-bridge v2.0.3 (zero virtual NICs, zero listening host ports)"
     );
 
     let (usb_tx, usb_rx, usb_thread) = if let Some(addr) = args.mock_usb {
-        let (tx, rx) = usb_aoa::spawn_mock_usb_transport(addr).await?;
+        let (tx, rx) = usb_aoa::spawn_mock_usb_transport(addr, usb_connected.clone()).await?;
         (tx, rx, None)
     } else {
-        let (tx, rx, handle) = usb_aoa::spawn_aoa_transport(shutdown.clone()).await?;
+        let (tx, rx, handle) = usb_aoa::spawn_aoa_transport(
+            shutdown.clone(),
+            usb_connected.clone(),
+            heartbeat_pending.clone(),
+        )
+        .await?;
         (tx, rx, Some(handle))
     };
 
     tokio::select! {
-        res = bridge::run_bridge_loop(allowed, args.stdio_bridge, usb_tx, usb_rx) => {
+        res = bridge::run_bridge_loop(
+            allowed,
+            args.stdio_bridge,
+            usb_tx,
+            usb_rx,
+            usb_connected,
+            heartbeat_pending,
+        ) => {
             shutdown.store(true, Ordering::SeqCst);
             if let Some(h) = usb_thread {
                 let _ = h.join();

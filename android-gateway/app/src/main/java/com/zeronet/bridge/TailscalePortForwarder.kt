@@ -22,13 +22,17 @@ import java.util.concurrent.atomic.AtomicInteger
  *   - Tailscale:31118 -> USB AOA -> Offline PC 127.0.0.1:21118 (RustDesk Direct)
  *   - Tailscale:32222 -> USB AOA -> Offline PC 127.0.0.1:22    (OpenSSH)
  *
- * P1-2 fix: per-connection errors and USB write failures NEVER terminate the ServerSocket accept loop.
+ * v2.0.3: Supports seamless USB transport hot-swap via `updateUsbSender()` and
+ * `closeActiveClientSocketsOnly()` so ServerSocket listeners stay alive across USB EIO glitches.
  */
 class TailscalePortForwarder(
     private val scope: CoroutineScope,
-    private val sendUsbFrame: (WireFrame) -> Boolean,
+    sendUsbFrame: (WireFrame) -> Boolean,
     private val onListenerError: (String) -> Unit = {}
 ) {
+    @Volatile
+    private var usbSender: (WireFrame) -> Boolean = sendUsbFrame
+
     private val nextChannelId = AtomicInteger(100)
     private val activeSockets = ConcurrentHashMap<Int, Socket>()
     private val serverSockets = mutableListOf<ServerSocket>()
@@ -36,6 +40,18 @@ class TailscalePortForwarder(
     @Volatile
     var boundHost: String = "127.0.0.1"
         private set
+
+    fun updateUsbSender(newSender: (WireFrame) -> Boolean) {
+        usbSender = newSender
+    }
+
+    /** Closes active client TCP connections without tearing down the 31118/32222 ServerSocket listeners. */
+    fun closeActiveClientSocketsOnly() {
+        val keys = activeSockets.keys.toList()
+        for (k in keys) {
+            activeSockets.remove(k)?.let { runCatching { it.close() } }
+        }
+    }
 
     fun start(
         rustdeskPort: Int = 31118,
@@ -94,7 +110,6 @@ class TailscalePortForwarder(
                     continue
                 }
 
-                // Isolate each client connection so a single failure never kills the accept loop
                 handleAcceptedSocket(sock, pcTarget)
             }
         }
@@ -112,7 +127,7 @@ class TailscalePortForwarder(
             .toByteArray(Charsets.UTF_8)
 
         val openOk = try {
-            sendUsbFrame(WireFrame(0, WireFrame.STREAM_CONTROL, WireFrame.FLAG_SYN, openMsg))
+            usbSender(WireFrame(0, WireFrame.STREAM_CONTROL, WireFrame.FLAG_SYN, openMsg))
         } catch (e: Exception) {
             logError("USB write threw on OpenForward ch=$chId", e)
             false
@@ -133,7 +148,7 @@ class TailscalePortForwarder(
                     val n = input.read(buf)
                     if (n <= 0) break
                     val ok = try {
-                        sendUsbFrame(WireFrame(chId, WireFrame.STREAM_TCP_FORWARD, 0, buf.copyOf(n)))
+                        usbSender(WireFrame(chId, WireFrame.STREAM_TCP_FORWARD, 0, buf.copyOf(n)))
                     } catch (e: Exception) {
                         logError("USB write threw on data ch=$chId", e)
                         false
@@ -203,7 +218,7 @@ class TailscalePortForwarder(
                 .toString()
                 .toByteArray(Charsets.UTF_8)
             runCatching {
-                sendUsbFrame(WireFrame(0, WireFrame.STREAM_CONTROL, WireFrame.FLAG_FIN, closeMsg))
+                usbSender(WireFrame(0, WireFrame.STREAM_CONTROL, WireFrame.FLAG_FIN, closeMsg))
             }
         }
     }
@@ -213,8 +228,7 @@ class TailscalePortForwarder(
             serverSockets.forEach { runCatching { it.close() } }
             serverSockets.clear()
         }
-        activeSockets.values.forEach { runCatching { it.close() } }
-        activeSockets.clear()
+        closeActiveClientSocketsOnly()
     }
 
     private fun logError(msg: String, t: Throwable? = null) {
@@ -224,7 +238,6 @@ class TailscalePortForwarder(
     companion object {
         private const val TAG = "TailscalePortForwarder"
 
-        /** Detects Tailscale CGNAT IPv4 address in 100.64.0.0/10 */
         fun findTailscaleAddress(): InetAddress? {
             return runCatching {
                 val ifaces = NetworkInterface.getNetworkInterfaces()?.toList() ?: return null

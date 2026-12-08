@@ -1,31 +1,34 @@
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 use zeronet_proto::{
     flags, ControlMsg, Frame, HttpProxyRequest, HttpProxyResponse, StreamType, MAX_PAYLOAD_LEN,
 };
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 pub async fn run_bridge_loop(
     allowed_targets: HashSet<String>,
     stdio_bridge: bool,
     usb_tx: mpsc::Sender<Frame>,
     mut usb_rx: mpsc::Receiver<Frame>,
+    usb_connected: Arc<AtomicBool>,
+    heartbeat_pending: Arc<AtomicBool>,
 ) -> Result<()> {
     let mut forwards: HashMap<u32, mpsc::Sender<Vec<u8>>> = HashMap::new();
     let (internal_tx, mut internal_rx) = mpsc::channel::<Frame>(256);
     let (stdio_err_tx, mut stdio_err_rx) = mpsc::channel::<HttpProxyResponse>(64);
+
+    // Never burst missed heartbeats after an outage (v2.0.3 zero-backlog heartbeat)
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(3));
+    heartbeat_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     let mut stdout_writer = if stdio_bridge {
         let stdin = tokio::io::stdin();
@@ -83,9 +86,9 @@ pub async fn run_bridge_loop(
     loop {
         tokio::select! {
             _ = heartbeat_tick.tick() => {
-                // F-2 fix: send periodic Heartbeat so Android detects live/dead pc-bridge within 9s
-                if let Ok(hb) = serde_json::to_vec(&ControlMsg::Heartbeat { ts_ms: now_ms() }) {
-                    let _ = usb_tx.try_send(Frame::new(0, StreamType::Control, 0, hb));
+                // Single-slot flag only when USB is connected; zero backlog during long outages
+                if usb_connected.load(Ordering::Acquire) {
+                    heartbeat_pending.store(true, Ordering::Release);
                 }
             }
             outbound = internal_rx.recv() => {
@@ -189,10 +192,10 @@ pub async fn run_bridge_loop(
                                         info!(channel_id, "closed local forward channel");
                                     }
                                 }
-                                ControlMsg::Heartbeat { ts_ms } => {
-                                    // Echo heartbeat back immediately
-                                    if let Ok(hb) = serde_json::to_vec(&ControlMsg::Heartbeat { ts_ms }) {
-                                        let _ = usb_tx.try_send(Frame::new(0, StreamType::Control, flags::ACK, hb));
+                                ControlMsg::Heartbeat { .. } => {
+                                    // Coalesce heartbeat reply into single pending slot (never queues bursts)
+                                    if usb_connected.load(Ordering::Acquire) {
+                                        heartbeat_pending.store(true, Ordering::Release);
                                     }
                                 }
                                 ControlMsg::ForwardAck { .. } => {}

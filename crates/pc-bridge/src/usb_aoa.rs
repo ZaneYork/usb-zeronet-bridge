@@ -5,14 +5,14 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 use zeronet_proto::{
-    Frame, AOA_PID_ACCESSORY, AOA_PID_ACCESSORY_ADB, AOA_REQ_GET_PROTOCOL,
-    AOA_REQ_SEND_STRING, AOA_REQ_START, AOA_VID_GOOGLE,
+    ControlMsg, Frame, StreamType, AOA_PID_ACCESSORY, AOA_PID_ACCESSORY_ADB,
+    AOA_REQ_GET_PROTOCOL, AOA_REQ_SEND_STRING, AOA_REQ_START, AOA_VID_GOOGLE,
 };
 
 const AOA_MANUFACTURER: &str = "ZeroNetBridge";
@@ -24,6 +24,14 @@ const AOA_SERIAL: &str = "ZN-AOA-0002";
 
 const BULK_TIMEOUT: Duration = Duration::from_millis(500);
 const READ_BUF_SIZE: usize = 16 * 1024;
+const MAX_CONSECUTIVE_STALLS: u32 = 3;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 struct AoaEndpoints {
     handle: DeviceHandle<UsbContext>,
@@ -38,8 +46,6 @@ impl Drop for AoaEndpoints {
     }
 }
 
-/// Scans USB devices for an AOA accessory without aborting the entire scan if a single device
-/// returns AccessDenied or cannot be opened. Rate-limits AccessDenied warnings.
 fn find_accessory_device(ctx: &UsbContext, last_access_warn: &mut Option<Instant>) -> Option<AoaEndpoints> {
     let devices = match ctx.devices() {
         Ok(d) => d,
@@ -111,10 +117,7 @@ fn find_accessory_device(ctx: &UsbContext, last_access_warn: &mut Option<Instant
                             });
                         }
                         Err(rusb::Error::Access) | Err(rusb::Error::Busy) => {
-                            warn!(
-                                iface_num,
-                                "AOA interface busy/access-denied; retrying"
-                            );
+                            warn!(iface_num, "AOA interface busy/access-denied; retrying");
                         }
                         Err(e) => {
                             debug!(iface_num, ?e, "failed to claim AOA interface");
@@ -211,6 +214,8 @@ fn try_negotiate_aoa(ctx: &UsbContext) -> bool {
 
 pub async fn spawn_aoa_transport(
     shutdown: Arc<AtomicBool>,
+    usb_connected: Arc<AtomicBool>,
+    heartbeat_pending: Arc<AtomicBool>,
 ) -> Result<(
     mpsc::Sender<Frame>,
     mpsc::Receiver<Frame>,
@@ -240,13 +245,30 @@ pub async fn spawn_aoa_transport(
                         ep_out = ep.ep_out,
                         "USB AOA accessory connected"
                     );
+                    usb_connected.store(true, Ordering::Release);
+                    // Send one fresh heartbeat immediately on connect (never queued/backlogged)
+                    heartbeat_pending.store(true, Ordering::Release);
+
                     let mut read_acc = BytesMut::with_capacity(READ_BUF_SIZE * 2);
                     let mut tmp = vec![0u8; READ_BUF_SIZE];
+                    let mut consecutive_stalls: u32 = 0;
 
                     'connected: loop {
                         if shutdown.load(Ordering::Relaxed) {
                             info!("USB thread stopping cleanly; releasing AOA interface");
                             break 'connected;
+                        }
+
+                        // Single-slot coalesced heartbeat: at most 1 fresh heartbeat ever sent
+                        if heartbeat_pending.swap(false, Ordering::AcqRel) {
+                            if let Ok(hb) = serde_json::to_vec(&ControlMsg::Heartbeat { ts_ms: now_ms() }) {
+                                if let Ok(raw) = Frame::new(0, StreamType::Control, 0, hb).encode() {
+                                    if let Err(e) = write_all_bulk(&ep.handle, ep.ep_out, &raw) {
+                                        warn!(?e, "USB bulk write failed on heartbeat; dropping handle for reconnect");
+                                        break 'connected;
+                                    }
+                                }
+                            }
                         }
 
                         while let Ok(frame) = out_rx.try_recv() {
@@ -263,6 +285,7 @@ pub async fn spawn_aoa_transport(
 
                         match ep.handle.read_bulk(ep.ep_in, &mut tmp, Duration::from_millis(50)) {
                             Ok(n) if n > 0 => {
+                                consecutive_stalls = 0;
                                 read_acc.extend_from_slice(&tmp[..n]);
                                 loop {
                                     match Frame::decode(&mut read_acc) {
@@ -279,8 +302,28 @@ pub async fn spawn_aoa_transport(
                                     }
                                 }
                             }
-                            Ok(_) => {}
-                            Err(rusb::Error::Timeout) => {}
+                            Ok(_) => {
+                                consecutive_stalls = 0;
+                            }
+                            Err(rusb::Error::Timeout) => {
+                                consecutive_stalls = 0;
+                            }
+                            Err(rusb::Error::Pipe) => {
+                                // Recoverable USB endpoint STALL: clear_halt without tearing down the session
+                                consecutive_stalls += 1;
+                                warn!(
+                                    consecutive_stalls,
+                                    "USB Bulk-IN endpoint stalled (Pipe); invoking clear_halt"
+                                );
+                                if let Err(ce) = ep.handle.clear_halt(ep.ep_in) {
+                                    warn!(?ce, "clear_halt(ep_in) failed; reconnecting");
+                                    break 'connected;
+                                }
+                                if consecutive_stalls >= MAX_CONSECUTIVE_STALLS {
+                                    warn!("too many consecutive USB stalls; releasing handle for reconnect");
+                                    break 'connected;
+                                }
+                            }
                             Err(e) => {
                                 warn!(?e, "USB bulk read disconnected; releasing handle for reconnect");
                                 break 'connected;
@@ -288,7 +331,8 @@ pub async fn spawn_aoa_transport(
                         }
                     }
 
-                    // Explicitly release interface and close WinUSB handle before exit or rescan
+                    usb_connected.store(false, Ordering::Release);
+                    heartbeat_pending.store(false, Ordering::Release);
                     drop(ep);
                     drop(ctx);
                     while out_rx.try_recv().is_ok() {}
@@ -297,6 +341,8 @@ pub async fn spawn_aoa_transport(
                     }
                 }
                 None => {
+                    usb_connected.store(false, Ordering::Release);
+                    heartbeat_pending.store(false, Ordering::Release);
                     debug!("no AOA device yet, attempting negotiation");
                     let switched = try_negotiate_aoa(&ctx);
                     drop(ctx);
@@ -315,11 +361,9 @@ pub async fn spawn_aoa_transport(
     Ok((out_tx, in_rx, join))
 }
 
-/// Hardwareless CI / dev mock USB transport:
-/// Connects outbound raw TCP to a mock Android USB gateway and streams raw WireFrames.
-/// Binds ZERO listening ports on pc-bridge.
 pub async fn spawn_mock_usb_transport(
     addr: String,
+    usb_connected: Arc<AtomicBool>,
 ) -> Result<(mpsc::Sender<Frame>, mpsc::Receiver<Frame>)> {
     let (out_tx, mut out_rx) = mpsc::channel::<Frame>(256);
     let (in_tx, in_rx) = mpsc::channel::<Frame>(256);
@@ -327,8 +371,10 @@ pub async fn spawn_mock_usb_transport(
     let stream = TcpStream::connect(&addr)
         .await
         .with_context(|| format!("connect --mock-usb to {addr}"))?;
+    usb_connected.store(true, Ordering::Release);
     let (mut rd, mut wr) = stream.into_split();
 
+    let conn_wr = usb_connected.clone();
     tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
             if let Ok(raw) = frame.encode() {
@@ -337,6 +383,7 @@ pub async fn spawn_mock_usb_transport(
                 }
             }
         }
+        conn_wr.store(false, Ordering::Release);
     });
 
     tokio::spawn(async move {
@@ -364,20 +411,31 @@ pub async fn spawn_mock_usb_transport(
                 }
             }
         }
+        usb_connected.store(false, Ordering::Release);
     });
 
     Ok((out_tx, in_rx))
 }
 
+/// Bulk-OUT write with single automatic `clear_halt` recovery on USB endpoint STALL (`rusb::Error::Pipe`).
 fn write_all_bulk(handle: &DeviceHandle<UsbContext>, ep_out: u8, mut data: &[u8]) -> Result<()> {
+    let mut retried_stall = false;
     while !data.is_empty() {
-        let written = handle
-            .write_bulk(ep_out, data, BULK_TIMEOUT)
-            .map_err(|e| anyhow!("bulk write error: {e}"))?;
-        if written == 0 {
-            return Err(anyhow!("bulk write returned 0 bytes"));
+        match handle.write_bulk(ep_out, data, BULK_TIMEOUT) {
+            Ok(0) => return Err(anyhow!("bulk write returned 0 bytes")),
+            Ok(written) => {
+                retried_stall = false;
+                data = &data[written..];
+            }
+            Err(rusb::Error::Pipe) if !retried_stall => {
+                retried_stall = true;
+                warn!("USB Bulk-OUT endpoint stalled (Pipe); invoking clear_halt and retrying once");
+                handle
+                    .clear_halt(ep_out)
+                    .map_err(|e| anyhow!("clear_halt(ep_out) failed: {e}"))?;
+            }
+            Err(e) => return Err(anyhow!("bulk write error: {e}")),
         }
-        data = &data[written..];
     }
     Ok(())
 }

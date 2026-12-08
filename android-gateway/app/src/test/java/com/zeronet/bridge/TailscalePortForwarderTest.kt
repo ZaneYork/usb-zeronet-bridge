@@ -15,10 +15,11 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class TailscalePortForwarderTest {
     @Test
-    fun acceptLoopSurvivesUsbWriteFailureAndForwardsSubsequentConnection() {
+    fun acceptLoopSurvivesUsbWriteFailureAndTransportHotSwap() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val writeCalls = AtomicInteger(0)
         val secondConnReceived = CountDownLatch(1)
+        val thirdConnReceived = CountDownLatch(1)
         var capturedSecondChannel = -1
 
         lateinit var forwarder: TailscalePortForwarder
@@ -26,13 +27,11 @@ class TailscalePortForwarderTest {
             scope = scope,
             sendUsbFrame = { frame ->
                 val n = writeCalls.incrementAndGet()
-                // Inject failure on first connection's OpenForward (P1-2 / G3)
                 if (n == 1) {
                     false
                 } else {
                     if (frame.streamType == WireFrame.STREAM_TCP_FORWARD) {
                         capturedSecondChannel = frame.channelId
-                        // Simulate PC echoing bytes back over USB return path
                         forwarder.onUsbForwardData(frame.channelId, "ECHO:".toByteArray() + frame.payload)
                         secondConnReceived.countDown()
                     }
@@ -66,6 +65,26 @@ class TailscalePortForwarderTest {
                 val read = s2.getInputStream().read(buf)
                 assertEquals("ECHO:PING", String(buf, 0, read))
                 assertTrue(capturedSecondChannel > 0)
+            }
+
+            // 3. Simulate USB EIO reconnect: clear client sockets & hot-swap USB sender while keeping port open
+            forwarder.closeActiveClientSocketsOnly()
+            forwarder.updateUsbSender { frame ->
+                if (frame.streamType == WireFrame.STREAM_TCP_FORWARD) {
+                    forwarder.onUsbForwardData(frame.channelId, "RECONNECTED:".toByteArray() + frame.payload)
+                    thirdConnReceived.countDown()
+                }
+                true
+            }
+
+            Socket("127.0.0.1", port).use { s3 ->
+                s3.soTimeout = 2000
+                s3.getOutputStream().write("OK".toByteArray())
+                s3.getOutputStream().flush()
+                assertTrue("third connection must succeed after transport hot-swap", thirdConnReceived.await(2, TimeUnit.SECONDS))
+                val buf = ByteArray(64)
+                val read = s3.getInputStream().read(buf)
+                assertEquals("RECONNECTED:OK", String(buf, 0, read))
             }
         } finally {
             forwarder.stop()

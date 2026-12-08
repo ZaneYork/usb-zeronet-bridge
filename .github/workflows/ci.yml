@@ -126,6 +126,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-ci
-          name: "Latest CI Build v2.0.2 (APK + pc-bridge Linux/Windows)"
+          name: "Latest CI Build v2.0.3 (APK + pc-bridge Linux/Windows)"
           make_latest: true
           files: release-assets/*

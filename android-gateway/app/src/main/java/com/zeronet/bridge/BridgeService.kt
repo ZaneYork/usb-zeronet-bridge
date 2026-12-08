@@ -12,6 +12,7 @@ import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
@@ -38,13 +39,14 @@ class BridgeService : Service() {
     private var forwarder: TailscalePortForwarder? = null
     private var readJob: Job? = null
     private var heartbeatJob: Job? = null
+    private var reconnectJob: Job? = null
     private val httpExecutor = HttpProxyExecutor()
 
     private val detachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == UsbManager.ACTION_USB_ACCESSORY_DETACHED) {
-                Log.i(TAG, "USB_ACCESSORY_DETACHED broadcast received; tearing down bridge")
-                handleDisconnected(activeSessionId, "USB 配件已拔出，等待重新插线")
+                Log.i(TAG, "USB_ACCESSORY_DETACHED broadcast received; shutting down bridge cleanly")
+                handleHardDisconnect(activeSessionId, "USB 配件已拔出，等待重新插线")
             }
         }
     }
@@ -78,17 +80,15 @@ class BridgeService : Service() {
             return START_NOT_STICKY
         }
 
-        // F-1 fix: if we already have an active healthy session for this accessory and not forced, keep it!
         if (isRunning && activeAccessory == accessory && usbTransport != null && !forceRestart) {
             Log.i(TAG, "Session #$activeSessionId already active for this accessory; ignoring duplicate start")
             publishStatus(running = true, host = boundHost, status = lastStatus)
             return START_NOT_STICKY
         }
 
-        // Advance session generation BEFORE tearing down old session so stale callbacks cannot kill the new one
         val mySessionId = sessionSeq.incrementAndGet()
         activeSessionId = mySessionId
-        teardownActiveSession()
+        teardownAll()
 
         val usbManager = getSystemService(USB_SERVICE) as UsbManager
         val transport = UsbAoaTransport(usbManager, accessory)
@@ -101,9 +101,6 @@ class BridgeService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-
-        usbTransport = transport
-        activeAccessory = accessory
 
         val fwd = TailscalePortForwarder(
             scope = scope,
@@ -118,40 +115,82 @@ class BridgeService : Service() {
         val bound = fwd.start(rustdeskPort = 31118, sshPort = 32222)
         forwarder = fwd
 
-        val lastPcActivityMs = AtomicLong(System.currentTimeMillis())
-        val pcAlive = AtomicBoolean(true)
+        attachTransportToSession(mySessionId, accessory, transport, fwd, bound, isReconnect = false)
+        return START_NOT_STICKY
+    }
 
-        val okMsg = "USB AOA 已连接，网桥运行中 ($bound:31118 / :32222)"
+    private fun attachTransportToSession(
+        mySessionId: Long,
+        accessory: UsbAccessory,
+        transport: UsbAoaTransport,
+        fwd: TailscalePortForwarder,
+        bound: String,
+        isReconnect: Boolean
+    ) {
+        usbTransport = transport
+        activeAccessory = accessory
+        fwd.updateUsbSender { frame -> transport.writeFrame(frame) }
+
+        val lastPcActivityElapsed = AtomicLong(SystemClock.elapsedRealtime())
+        val pcAlive = AtomicBoolean(true)
+        val heartbeatInFlight = AtomicBoolean(false)
+        val probeDelayMs = AtomicLong(HEARTBEAT_BASE_MS)
+
+        val okMsg = if (isReconnect) {
+            "USB AOA 已自动重连，网桥运行中 ($bound:31118 / :32222)"
+        } else {
+            "USB AOA 已连接，网桥运行中 ($bound:31118 / :32222)"
+        }
         updateNotification(okMsg)
         publishStatus(running = true, host = bound, status = okMsg)
 
-        // F-2 fix: periodic 3s heartbeat + 9s host-dead detection
+        // v2.0.3: Zero-burst single-in-flight exponential-backoff heartbeat using monotonic clock
+        heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
             while (isActive && activeSessionId == mySessionId) {
-                delay(HEARTBEAT_INTERVAL_MS)
+                delay(probeDelayMs.get())
                 if (activeSessionId != mySessionId) break
 
-                val hbPayload = JSONObject()
-                    .put("type", "Heartbeat")
-                    .put("ts_ms", System.currentTimeMillis())
-                    .toString()
-                    .toByteArray(Charsets.UTF_8)
-                transport.writeFrame(WireFrame(0, WireFrame.STREAM_CONTROL, 0, hbPayload))
-
-                val idleMs = System.currentTimeMillis() - lastPcActivityMs.get()
+                val idleMs = SystemClock.elapsedRealtime() - lastPcActivityElapsed.get()
                 if (idleMs > HOST_TIMEOUT_MS && pcAlive.compareAndSet(true, false)) {
-                    val warnMsg = "USB 配件在线，但 PC 端 pc-bridge 无响应（心跳超时 >9s），等待恢复..."
+                    val warnMsg = "USB 配件在线，但 PC 端 pc-bridge 无响应（心跳超时 >9s），退避探测中..."
                     Log.w(TAG, warnMsg)
                     updateNotification(warnMsg)
                     publishStatus(running = true, host = bound, status = warnMsg)
                 }
+
+                // Back off probe cadence when PC is unresponsive (3s -> 6s -> 12s -> 24s -> 30s)
+                if (!pcAlive.get()) {
+                    val nextDelay = (probeDelayMs.get() * 2).coerceAtMost(HEARTBEAT_MAX_BACKOFF_MS)
+                    probeDelayMs.set(nextDelay)
+                }
+
+                // Single in-flight probe: never pile up heartbeats into kernel USB FIFO
+                if (heartbeatInFlight.compareAndSet(false, true)) {
+                    try {
+                        val hbPayload = JSONObject()
+                            .put("type", "Heartbeat")
+                            .put("ts_ms", System.currentTimeMillis())
+                            .toString()
+                            .toByteArray(Charsets.UTF_8)
+                        val wrote = transport.writeFrame(WireFrame(0, WireFrame.STREAM_CONTROL, 0, hbPayload))
+                        if (!wrote) {
+                            val nextDelay = (probeDelayMs.get() * 2).coerceAtMost(HEARTBEAT_MAX_BACKOFF_MS)
+                            probeDelayMs.set(nextDelay)
+                        }
+                    } finally {
+                        heartbeatInFlight.set(false)
+                    }
+                }
             }
         }
 
+        readJob?.cancel()
         readJob = scope.launch {
             transport.readLoop(
                 onFrame = { frame ->
-                    lastPcActivityMs.set(System.currentTimeMillis())
+                    lastPcActivityElapsed.set(SystemClock.elapsedRealtime())
+                    probeDelayMs.set(HEARTBEAT_BASE_MS)
                     if (pcAlive.compareAndSet(false, true) && activeSessionId == mySessionId) {
                         val recovered = "USB AOA 已连接，PC 在线 ($bound:31118 / :32222)"
                         Log.i(TAG, recovered)
@@ -174,21 +213,72 @@ class BridgeService : Service() {
                 },
                 onDisconnected = { reason ->
                     if (activeSessionId == mySessionId) {
-                        handleDisconnected(mySessionId, reason)
+                        enterReconnectLoop(mySessionId, reason)
                     } else {
                         Log.d(TAG, "Ignoring stale onDisconnected for session #$mySessionId (active=#$activeSessionId)")
                     }
                 }
             )
         }
-
-        return START_NOT_STICKY
     }
 
-    private fun teardownActiveSession() {
+    /**
+     * v2.0.3: On transient USB EIO (unstable cable or PC host restart), keep 31118/32222
+     * ServerSocket listeners alive and attempt exponential-backoff USB accessory reopen.
+     */
+    private fun enterReconnectLoop(mySessionId: Long, reason: String) {
+        if (activeSessionId != mySessionId) return
+        Log.w(TAG, "USB transient disconnect on session #$mySessionId ($reason); keeping listeners alive & reconnecting")
+
         heartbeatJob?.cancel()
         heartbeatJob = null
-        // Close transport FIRST so readLoop sees closed=true before job cancellation
+        usbTransport?.close()
+        usbTransport = null
+        forwarder?.updateUsbSender { false }
+        forwarder?.closeActiveClientSocketsOnly()
+
+        val msg = "USB 链路瞬断（$reason），保持监听并自动重连中..."
+        updateNotification(msg)
+        publishStatus(running = true, host = boundHost, status = msg)
+
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            val usbManager = getSystemService(USB_SERVICE) as UsbManager
+            val deadline = SystemClock.elapsedRealtime() + RECONNECT_WINDOW_MS
+            var backoffMs = 1_000L
+
+            while (isActive && activeSessionId == mySessionId && SystemClock.elapsedRealtime() < deadline) {
+                delay(backoffMs)
+                if (activeSessionId != mySessionId) return@launch
+
+                val acc = runCatching { usbManager.accessoryList?.firstOrNull() }.getOrNull()
+                if (acc != null && usbManager.hasPermission(acc)) {
+                    val newTransport = UsbAoaTransport(usbManager, acc)
+                    if (newTransport.open()) {
+                        val fwd = forwarder
+                        if (fwd != null && activeSessionId == mySessionId) {
+                            Log.i(TAG, "Auto-reconnected USB AOA accessory on session #$mySessionId")
+                            attachTransportToSession(mySessionId, acc, newTransport, fwd, fwd.boundHost, isReconnect = true)
+                            return@launch
+                        } else {
+                            newTransport.close()
+                        }
+                    }
+                }
+                backoffMs = (backoffMs * 2).coerceAtMost(8_000L)
+            }
+
+            if (activeSessionId == mySessionId) {
+                handleHardDisconnect(mySessionId, "自动重连超时，等待重新插线")
+            }
+        }
+    }
+
+    private fun teardownAll() {
+        reconnectJob?.cancel()
+        reconnectJob = null
+        heartbeatJob?.cancel()
+        heartbeatJob = null
         usbTransport?.close()
         usbTransport = null
         readJob?.cancel()
@@ -198,10 +288,10 @@ class BridgeService : Service() {
         activeAccessory = null
     }
 
-    private fun handleDisconnected(sessionId: Long, reason: String) {
+    private fun handleHardDisconnect(sessionId: Long, reason: String) {
         if (sessionId != activeSessionId) return
-        Log.i(TAG, "Bridge session #$sessionId disconnected: $reason")
-        teardownActiveSession()
+        Log.i(TAG, "Bridge session #$sessionId hard disconnected: $reason")
+        teardownAll()
         val msg = "未检测到 USB AOA 配件（$reason）"
         publishStatus(running = false, host = boundHost, status = msg)
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
@@ -228,7 +318,7 @@ class BridgeService : Service() {
             NotificationChannel(channelId, "ZeroNet Tailscale USB Bridge", NotificationManager.IMPORTANCE_LOW)
         )
         return Notification.Builder(this, channelId)
-            .setContentTitle("ZeroNet USB Bridge v2.0.2")
+            .setContentTitle("ZeroNet USB Bridge v2.0.3")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .build()
@@ -246,7 +336,7 @@ class BridgeService : Service() {
     override fun onDestroy() {
         runCatching { unregisterReceiver(detachReceiver) }
         activeSessionId = sessionSeq.incrementAndGet()
-        teardownActiveSession()
+        teardownAll()
         isRunning = false
         isStarting = false
         scope.cancel()
@@ -257,8 +347,10 @@ class BridgeService : Service() {
 
     companion object {
         private const val TAG = "BridgeService"
-        private const val HEARTBEAT_INTERVAL_MS = 3_000L
+        private const val HEARTBEAT_BASE_MS = 3_000L
+        private const val HEARTBEAT_MAX_BACKOFF_MS = 30_000L
         private const val HOST_TIMEOUT_MS = 9_000L
+        private const val RECONNECT_WINDOW_MS = 60_000L
 
         const val ACTION_STATUS = "com.zeronet.bridge.BRIDGE_STATUS"
         const val EXTRA_RUNNING = "running"
