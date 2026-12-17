@@ -13,22 +13,32 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Listens ONLY on the Android device's Tailscale CGNAT IP (100.64.0.0/10) on dedicated
- * high ports (31118 -> PC RustDesk 21118, 32222 -> PC SSH 22).
- * v2.3.2: Per-channel non-blocking write queue so slow remote clients never stall USB readLoop.
+ * Listens on Tailscale CGNAT IP (100.64.0.0/10) by default, or on 0.0.0.0 when
+ * LAN access is explicitly enabled in [accessPolicy], forwarding dedicated high ports
+ * (31118 -> PC RustDesk 21118, 32222 -> PC SSH 22).
+ *
+ * Security (v2.3.3):
+ * - Every accepted socket is verified against [accessPolicy] (fail-closed IP/CIDR whitelist)
+ *   BEFORE allocating a USB channel or sending OpenForward to the offline PC.
+ * - Non-loopback clients are subject to per-IP connection rate limiting and concurrency caps.
  */
 class TailscalePortForwarder(
     private val scope: CoroutineScope,
     sendUsbFrame: (WireFrame) -> Boolean,
-    private val onListenerError: (String) -> Unit = {}
+    private val onListenerError: (String) -> Unit = {},
+    @Volatile var accessPolicy: LanAccessPolicy = LanAccessPolicy.tailscaleOnly(),
+    private val onClientRejected: (String) -> Unit = {}
 ) {
     private data class ForwardConn(
         val socket: Socket,
-        val writeQueue: Channel<ByteArray>
+        val writeQueue: Channel<ByteArray>,
+        val remoteIp: String?,
+        val countedPerIp: Boolean
     )
 
     @Volatile
@@ -36,22 +46,38 @@ class TailscalePortForwarder(
 
     private val nextChannelId = AtomicInteger(100)
     private val activeConns = ConcurrentHashMap<Int, ForwardConn>()
+    private val activePerIp = ConcurrentHashMap<String, AtomicInteger>()
+    private val connectTimestampsPerIp = ConcurrentHashMap<String, ArrayDeque<Long>>()
     private val serverSockets = mutableListOf<ServerSocket>()
+
     val errorCount = AtomicInteger(0)
+    val rejectedCount = AtomicInteger(0)
+
     @Volatile
     var boundHost: String = "127.0.0.1"
         private set
+
+    @Volatile
+    private var configuredRustdeskPort: Int = 31118
+
+    @Volatile
+    private var configuredSshPort: Int = 32222
 
     fun updateUsbSender(newSender: (WireFrame) -> Boolean) {
         usbSender = newSender
     }
 
+    fun updateAccessPolicy(newPolicy: LanAccessPolicy) {
+        accessPolicy = newPolicy
+    }
+
     fun closeActiveClientSocketsOnly() {
         val keys = activeConns.keys.toList()
         for (k in keys) {
-            activeConns.remove(k)?.let {
-                it.writeQueue.close()
-                runCatching { it.socket.close() }
+            activeConns.remove(k)?.let { conn ->
+                releasePerIpSlot(conn)
+                conn.writeQueue.close()
+                runCatching { conn.socket.close() }
             }
         }
     }
@@ -61,13 +87,58 @@ class TailscalePortForwarder(
         sshPort: Int = 32222,
         bindAddrOverride: InetAddress? = null
     ): String {
-        val bindAddr = bindAddrOverride ?: findTailscaleAddress() ?: InetAddress.getByName("127.0.0.1")
+        configuredRustdeskPort = rustdeskPort
+        configuredSshPort = sshPort
+        val bindAddr = bindAddrOverride ?: resolveBindAddress(accessPolicy)
         boundHost = bindAddr.hostAddress ?: "127.0.0.1"
         startListener(bindAddr, rustdeskPort, "127.0.0.1:21118")
         if (sshPort > 0) {
             startListener(bindAddr, sshPort, "127.0.0.1:22")
         }
         return boundHost
+    }
+
+    /**
+     * Updates access policy and rebinds listeners if the bind mode (Tailscale-only vs 0.0.0.0)
+     * changed, without interrupting the underlying USB AOA transport.
+     */
+    fun rebindListeners(newPolicy: LanAccessPolicy): String {
+        val oldBind = boundHost
+        accessPolicy = newPolicy
+        val nextAddr = resolveBindAddress(newPolicy)
+        val nextHost = nextAddr.hostAddress ?: "127.0.0.1"
+
+        // Disconnect any currently active clients that are no longer allowed by the new policy
+        val keys = activeConns.keys.toList()
+        for (k in keys) {
+            val conn = activeConns[k] ?: continue
+            if (!newPolicy.isAllowed(conn.socket.inetAddress)) {
+                closeChannel(k, notifyPc = true)
+            }
+        }
+
+        if (nextHost == oldBind && synchronized(serverSockets) { serverSockets.isNotEmpty() }) {
+            return boundHost
+        }
+
+        synchronized(serverSockets) {
+            serverSockets.forEach { runCatching { it.close() } }
+            serverSockets.clear()
+        }
+        boundHost = nextHost
+        startListener(nextAddr, configuredRustdeskPort, "127.0.0.1:21118")
+        if (configuredSshPort > 0) {
+            startListener(nextAddr, configuredSshPort, "127.0.0.1:22")
+        }
+        return boundHost
+    }
+
+    private fun resolveBindAddress(policy: LanAccessPolicy): InetAddress {
+        return if (policy.lanEnabled) {
+            InetAddress.getByName("0.0.0.0")
+        } else {
+            findTailscaleAddress() ?: InetAddress.getByName("127.0.0.1")
+        }
     }
 
     fun startSingleListener(bindAddr: InetAddress, listenPort: Int, pcTarget: String): Int {
@@ -117,11 +188,84 @@ class TailscalePortForwarder(
         }
     }
 
+    private fun checkRateLimit(remoteIp: String): Boolean {
+        val now = System.currentTimeMillis()
+        val dq = connectTimestampsPerIp.computeIfAbsent(remoteIp) { ArrayDeque() }
+        synchronized(dq) {
+            while (dq.isNotEmpty() && now - dq.first() > RATE_WINDOW_MS) {
+                dq.removeFirst()
+            }
+            if (dq.size >= MAX_CONNECTS_PER_WINDOW) {
+                return false
+            }
+            dq.addLast(now)
+            return true
+        }
+    }
+
+    private fun acquirePerIpSlot(remoteIp: String): Boolean {
+        val counter = activePerIp.computeIfAbsent(remoteIp) { AtomicInteger(0) }
+        while (true) {
+            val cur = counter.get()
+            if (cur >= MAX_CONCURRENT_PER_IP) return false
+            if (counter.compareAndSet(cur, cur + 1)) return true
+        }
+    }
+
+    private fun releasePerIpSlot(conn: ForwardConn) {
+        if (!conn.countedPerIp || conn.remoteIp == null) return
+        val counter = activePerIp[conn.remoteIp] ?: return
+        val left = counter.decrementAndGet()
+        if (left <= 0) {
+            activePerIp.remove(conn.remoteIp, counter)
+        }
+    }
+
     private fun handleAcceptedSocket(sock: Socket, pcTarget: String) {
+        val remoteAddr = sock.inetAddress
+        val remoteIp = remoteAddr?.hostAddress ?: "unknown"
+        val policy = accessPolicy
+
+        // 1. Strict IP/CIDR whitelist enforcement BEFORE touching USB
+        if (!policy.isAllowed(remoteAddr)) {
+            rejectedCount.incrementAndGet()
+            runCatching { sock.close() }
+            val msg = "已拦截未授权来源 $remoteIp (目标 $pcTarget)"
+            logWarn(msg)
+            onClientRejected(msg)
+            return
+        }
+
+        // 2. Per-IP rate limit & concurrency cap for non-loopback peers
+        val enforceLimits = remoteAddr != null && !remoteAddr.isLoopbackAddress
+        if (enforceLimits) {
+            if (!checkRateLimit(remoteIp)) {
+                rejectedCount.incrementAndGet()
+                runCatching { sock.close() }
+                val msg = "已限流高频连接来源 $remoteIp"
+                logWarn(msg)
+                onClientRejected(msg)
+                return
+            }
+            if (!acquirePerIpSlot(remoteIp)) {
+                rejectedCount.incrementAndGet()
+                runCatching { sock.close() }
+                val msg = "已拦截超出并发上限来源 $remoteIp (上限 $MAX_CONCURRENT_PER_IP)"
+                logWarn(msg)
+                onClientRejected(msg)
+                return
+            }
+        }
+
         runCatching { sock.tcpNoDelay = true }
         val chId = nextChannelId.getAndIncrement()
         val writeQueue = Channel<ByteArray>(capacity = 128)
-        activeConns[chId] = ForwardConn(sock, writeQueue)
+        activeConns[chId] = ForwardConn(
+            socket = sock,
+            writeQueue = writeQueue,
+            remoteIp = remoteIp,
+            countedPerIp = enforceLimits
+        )
 
         val openMsg = JSONObject()
             .put("type", "OpenForward")
@@ -229,6 +373,7 @@ class TailscalePortForwarder(
 
     private fun closeChannel(channelId: Int, notifyPc: Boolean) {
         val conn = activeConns.remove(channelId) ?: return
+        releasePerIpSlot(conn)
         conn.writeQueue.close()
         runCatching { conn.socket.close() }
         if (notifyPc) {
@@ -255,8 +400,15 @@ class TailscalePortForwarder(
         runCatching { Log.e(TAG, msg, t) }
     }
 
+    private fun logWarn(msg: String) {
+        runCatching { Log.w(TAG, msg) }
+    }
+
     companion object {
         private const val TAG = "TailscalePortForwarder"
+        private const val RATE_WINDOW_MS = 10_000L
+        private const val MAX_CONNECTS_PER_WINDOW = 30
+        private const val MAX_CONCURRENT_PER_IP = 16
 
         fun findTailscaleAddress(): InetAddress? {
             return runCatching {
@@ -264,13 +416,8 @@ class TailscalePortForwarder(
                 for (iface in ifaces) {
                     if (!iface.isUp || iface.isLoopback) continue
                     for (addr in iface.inetAddresses.toList()) {
-                        if (addr is Inet4Address) {
-                            val b = addr.address
-                            val first = b[0].toInt() and 0xFF
-                            val second = b[1].toInt() and 0xFF
-                            if (first == 100 && second in 64..127) {
-                                return addr
-                            }
+                        if (addr is Inet4Address && LanAccessPolicy.isTailscaleAddress(addr)) {
+                            return addr
                         }
                     }
                 }

@@ -67,6 +67,18 @@ class BridgeService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_RELOAD_POLICY) {
+            val fwd = forwarder
+            if (isRunning && fwd != null) {
+                val policy = LanConfigStore.loadPolicy(this)
+                val bound = fwd.rebindListeners(policy)
+                val msg = formatRunningStatus(bound, policy, isReconnect = false)
+                updateNotification(msg)
+                publishStatus(running = true, host = bound, status = msg)
+            }
+            return START_NOT_STICKY
+        }
+
         startForegroundNotification("正在连接 USB AOA 配件...")
 
         val accessory: UsbAccessory? = if (Build.VERSION.SDK_INT >= 33) {
@@ -107,6 +119,7 @@ class BridgeService : Service() {
             return START_NOT_STICKY
         }
 
+        val policy = LanConfigStore.loadPolicy(this)
         val fwd = TailscalePortForwarder(
             scope = scope,
             sendUsbFrame = { false },
@@ -115,6 +128,14 @@ class BridgeService : Service() {
                     updateNotification("端口监听异常: $err")
                     publishStatus(running = isRunning, host = boundHost, status = err)
                 }
+            },
+            accessPolicy = policy,
+            onClientRejected = { info ->
+                lastRejected = info
+                sendBroadcast(Intent(ACTION_REJECTED).apply {
+                    setPackage(packageName)
+                    putExtra(EXTRA_REJECTED, info)
+                })
             }
         )
         val bound = fwd.start(rustdeskPort = 31118, sshPort = 32222)
@@ -123,6 +144,16 @@ class BridgeService : Service() {
 
         attachTransportToSession(mySessionId, accessory, transport, fwd, bound, isReconnect = false)
         return START_NOT_STICKY
+    }
+
+    private fun formatRunningStatus(bound: String, policy: LanAccessPolicy, isReconnect: Boolean): String {
+        val prefix = if (isReconnect) "USB AOA 已自动重连，网桥运行中" else "USB AOA 已连接，网桥运行中"
+        val modeSuffix = if (policy.lanEnabled) {
+            " (Tailscale + 局域网白名单 ${policy.rules.size} 条，端口 :31118 / :32222)"
+        } else {
+            " ($bound:31118 / :32222)"
+        }
+        return "$prefix$modeSuffix"
     }
 
     private fun attachTransportToSession(
@@ -172,11 +203,7 @@ class BridgeService : Service() {
         val heartbeatInFlight = AtomicBoolean(false)
         val probeDelayMs = AtomicLong(HEARTBEAT_BASE_MS)
 
-        val okMsg = if (isReconnect) {
-            "USB AOA 已自动重连，网桥运行中 ($bound:31118 / :32222)"
-        } else {
-            "USB AOA 已连接，网桥运行中 ($bound:31118 / :32222)"
-        }
+        val okMsg = formatRunningStatus(bound, fwd.accessPolicy, isReconnect)
         updateNotification(okMsg)
         publishStatus(running = true, host = bound, status = okMsg)
 
@@ -191,7 +218,7 @@ class BridgeService : Service() {
                     val warnMsg = "USB 配件在线，但 PC 端 pc-bridge 无响应（心跳超时 >9s），退避探测中..."
                     Log.w(TAG, warnMsg)
                     updateNotification(warnMsg)
-                    publishStatus(running = true, host = bound, status = warnMsg)
+                    publishStatus(running = true, host = fwd.boundHost, status = warnMsg)
                 }
 
                 if (!pcAlive.get()) {
@@ -225,10 +252,10 @@ class BridgeService : Service() {
                     lastPcActivityElapsed.set(SystemClock.elapsedRealtime())
                     probeDelayMs.set(HEARTBEAT_BASE_MS)
                     if (pcAlive.compareAndSet(false, true) && activeSessionId == mySessionId) {
-                        val recovered = "USB AOA 已连接，PC 在线 ($bound:31118 / :32222)"
+                        val recovered = formatRunningStatus(fwd.boundHost, fwd.accessPolicy, isReconnect = false)
                         Log.i(TAG, recovered)
                         updateNotification(recovered)
-                        publishStatus(running = true, host = bound, status = recovered)
+                        publishStatus(running = true, host = fwd.boundHost, status = recovered)
                     }
 
                     when (frame.streamType) {
@@ -361,10 +388,10 @@ class BridgeService : Service() {
         val channelId = "zeronet_bridge"
         val mgr = getSystemService(NotificationManager::class.java)
         mgr.createNotificationChannel(
-            NotificationChannel(channelId, "ZeroNet Tailscale USB Bridge", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(channelId, "ZeroNet USB Bridge", NotificationManager.IMPORTANCE_LOW)
         )
         return Notification.Builder(this, channelId)
-            .setContentTitle("ZeroNet USB Bridge v2.3.2")
+            .setContentTitle("ZeroNet USB Bridge v2.3.3")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .build()
@@ -399,9 +426,12 @@ class BridgeService : Service() {
         private const val RECONNECT_WINDOW_MS = 60_000L
 
         const val ACTION_STATUS = "com.zeronet.bridge.BRIDGE_STATUS"
+        const val ACTION_REJECTED = "com.zeronet.bridge.CLIENT_REJECTED"
+        const val ACTION_RELOAD_POLICY = "com.zeronet.bridge.RELOAD_POLICY"
         const val EXTRA_RUNNING = "running"
         const val EXTRA_HOST = "host"
         const val EXTRA_STATUS = "status"
+        const val EXTRA_REJECTED = "rejected"
         const val EXTRA_FORCE_RESTART = "force_restart"
 
         @Volatile
@@ -412,5 +442,7 @@ class BridgeService : Service() {
         var boundHost: String = "127.0.0.1"
         @Volatile
         var lastStatus: String = "等待 USB 连接..."
+        @Volatile
+        var lastRejected: String = ""
     }
 }
