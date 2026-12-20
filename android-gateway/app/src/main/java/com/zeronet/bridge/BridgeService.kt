@@ -71,8 +71,9 @@ class BridgeService : Service() {
             val fwd = forwarder
             if (isRunning && fwd != null) {
                 val policy = LanConfigStore.loadPolicy(this)
-                val bound = fwd.rebindListeners(policy)
-                val msg = formatRunningStatus(bound, policy, isReconnect = false)
+                val mappings = PortMappingStore.loadMappings(this)
+                val bound = fwd.rebindListeners(policy, mappings)
+                val msg = formatRunningStatus(bound, policy, mappings, isReconnect = false)
                 updateNotification(msg)
                 publishStatus(running = true, host = bound, status = msg)
             }
@@ -120,6 +121,7 @@ class BridgeService : Service() {
         }
 
         val policy = LanConfigStore.loadPolicy(this)
+        val mappings = PortMappingStore.loadMappings(this)
         val fwd = TailscalePortForwarder(
             scope = scope,
             sendUsbFrame = { false },
@@ -138,7 +140,7 @@ class BridgeService : Service() {
                 })
             }
         )
-        val bound = fwd.start(rustdeskPort = 31118, sshPort = 32222)
+        val bound = fwd.start(mappings = mappings)
         forwarder = fwd
         outboundTcp = OutboundTcpExecutor(scope) { false }
 
@@ -146,12 +148,22 @@ class BridgeService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun formatRunningStatus(bound: String, policy: LanAccessPolicy, isReconnect: Boolean): String {
+    private fun formatRunningStatus(
+        bound: String,
+        policy: LanAccessPolicy,
+        mappings: List<PortMapping>,
+        isReconnect: Boolean
+    ): String {
         val prefix = if (isReconnect) "USB AOA 已自动重连，网桥运行中" else "USB AOA 已连接，网桥运行中"
-        val modeSuffix = if (policy.lanEnabled) {
-            " (Tailscale + 局域网白名单 ${policy.rules.size} 条，端口 :31118 / :32222)"
+        val portsSummary = if (mappings.isEmpty()) {
+            "无转发端口"
         } else {
-            " ($bound:31118 / :32222)"
+            mappings.joinToString(", ") { ":${it.listenPort}→${it.targetPort}" }
+        }
+        val modeSuffix = if (policy.lanEnabled) {
+            " (Tailscale + 局域网白名单 ${policy.rules.size} 条 | $portsSummary)"
+        } else {
+            " ($bound | $portsSummary)"
         }
         return "$prefix$modeSuffix"
     }
@@ -203,7 +215,7 @@ class BridgeService : Service() {
         val heartbeatInFlight = AtomicBoolean(false)
         val probeDelayMs = AtomicLong(HEARTBEAT_BASE_MS)
 
-        val okMsg = formatRunningStatus(bound, fwd.accessPolicy, isReconnect)
+        val okMsg = formatRunningStatus(bound, fwd.accessPolicy, fwd.activeMappings, isReconnect)
         updateNotification(okMsg)
         publishStatus(running = true, host = bound, status = okMsg)
 
@@ -252,7 +264,7 @@ class BridgeService : Service() {
                     lastPcActivityElapsed.set(SystemClock.elapsedRealtime())
                     probeDelayMs.set(HEARTBEAT_BASE_MS)
                     if (pcAlive.compareAndSet(false, true) && activeSessionId == mySessionId) {
-                        val recovered = formatRunningStatus(fwd.boundHost, fwd.accessPolicy, isReconnect = false)
+                        val recovered = formatRunningStatus(fwd.boundHost, fwd.accessPolicy, fwd.activeMappings, isReconnect = false)
                         Log.i(TAG, recovered)
                         updateNotification(recovered)
                         publishStatus(running = true, host = fwd.boundHost, status = recovered)
@@ -391,7 +403,7 @@ class BridgeService : Service() {
             NotificationChannel(channelId, "ZeroNet USB Bridge", NotificationManager.IMPORTANCE_LOW)
         )
         return Notification.Builder(this, channelId)
-            .setContentTitle("ZeroNet USB Bridge v2.3.3")
+            .setContentTitle("ZeroNet USB Bridge v2.4.0")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .build()

@@ -33,9 +33,12 @@ class MainActivity : AppCompatActivity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var statusText: TextView
     private lateinit var portMapText: TextView
+    private lateinit var mappingsInput: EditText
+    private lateinit var mappingStatusText: TextView
     private lateinit var lanSwitch: Switch
     private lateinit var whitelistInput: EditText
     private lateinit var lanStatusText: TextView
+    private lateinit var selfTestBtn: Button
     private lateinit var selfTestText: TextView
 
     private val eventReceiver = object : BroadcastReceiver() {
@@ -77,10 +80,44 @@ class MainActivity : AppCompatActivity() {
         statusText = TextView(this).apply { text = "正在检测网络与 USB AOA 配件..." }
         portMapText = TextView(this).apply { setPadding(0, 24, 0, 24) }
 
+        // Docker-style port mapping editor
+        val mappingHeader = TextView(this).apply {
+            text = "端口映射清单（类似 Docker -p：手机端口:PC端口）"
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 12, 0, 8)
+        }
+        mappingsInput = EditText(this).apply {
+            hint = "每行一条：手机端口:PC端口 [# 备注]\n默认：\n31118:21118 # RustDesk\n32222:22 # SSH\n示例：33389:3389 # RDP"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            typeface = Typeface.MONOSPACE
+            minLines = 3
+            setText(PortMappingStore.getRaw(this@MainActivity))
+        }
+        val mappingBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val saveMappingsBtn = Button(this).apply {
+            text = "保存端口映射并生效"
+            setOnClickListener { savePortMappings() }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.5f)
+        }
+        val resetMappingsBtn = Button(this).apply {
+            text = "恢复默认"
+            setOnClickListener { resetDefaultPortMappings() }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        mappingBtnRow.addView(saveMappingsBtn)
+        mappingBtnRow.addView(resetMappingsBtn)
+
+        mappingStatusText = TextView(this).apply {
+            setPadding(0, 8, 0, 20)
+        }
+
+        // LAN security access controls
         val lanHeader = TextView(this).apply {
             text = "局域网安全接入（免 Tailscale）"
             setTypeface(null, Typeface.BOLD)
-            setPadding(0, 16, 0, 8)
+            setPadding(0, 12, 0, 8)
         }
         lanSwitch = Switch(this).apply {
             text = "允许局域网连接（长期生效，仅放行白名单）"
@@ -90,6 +127,7 @@ class MainActivity : AppCompatActivity() {
         whitelistInput = EditText(this).apply {
             hint = "允许的局域网 IP 或 CIDR（换行/逗号分隔）\n例如：\n192.168.1.50\n192.168.1.0/24"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            typeface = Typeface.MONOSPACE
             minLines = 3
             setText(LanConfigStore.getWhitelistRaw(this@MainActivity))
         }
@@ -108,17 +146,20 @@ class MainActivity : AppCompatActivity() {
                 checkAndAttachAccessory(sourceIntent = null, forceRestart = true)
             }
         }
-        val selfTestBtn = Button(this).apply {
-            text = "回程自检 (31118 → PC 21118 → 回包)"
+        selfTestBtn = Button(this).apply {
             setOnClickListener { runReturnPathSelfTest() }
         }
         selfTestText = TextView(this).apply {
             setPadding(0, 20, 0, 0)
-            text = "自检提示：在 PC 端 127.0.0.1:21118 运行 echo/RustDesk 后点击上方按钮验证双程连通。"
+            text = "自检提示：在 PC 端启动首条映射对应的本地服务后，点击上方按钮验证双程连通。"
         }
 
         layout.addView(statusText)
         layout.addView(portMapText)
+        layout.addView(mappingHeader)
+        layout.addView(mappingsInput)
+        layout.addView(mappingBtnRow)
+        layout.addView(mappingStatusText)
         layout.addView(lanHeader)
         layout.addView(lanSwitch)
         layout.addView(whitelistInput)
@@ -138,6 +179,7 @@ class MainActivity : AppCompatActivity() {
         ContextCompat.registerReceiver(this, eventReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
 
         refreshNetworkInfo()
+        refreshMappingStatusSummary()
         refreshLanStatusSummary()
     }
 
@@ -151,11 +193,63 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshNetworkInfo()
+        refreshMappingStatusSummary()
         refreshLanStatusSummary()
         if (BridgeService.isRunning) {
             statusText.text = BridgeService.lastStatus
         } else if (!BridgeService.isStarting) {
             checkAndAttachAccessory(intent, forceRestart = false)
+        }
+    }
+
+    private fun triggerServiceReload() {
+        if (BridgeService.isRunning) {
+            val reloadIntent = Intent(this, BridgeService::class.java).apply {
+                action = BridgeService.ACTION_RELOAD_POLICY
+            }
+            startService(reloadIntent)
+        }
+    }
+
+    private fun savePortMappings() {
+        val raw = mappingsInput.text?.toString() ?: ""
+        val parsed = PortMapping.parseList(raw)
+
+        if (parsed.invalidEntries.isNotEmpty()) {
+            mappingStatusText.text =
+                "保存失败：格式无效（需 手机端口1024~65535:PC端口1~65535，且不可重复）：${parsed.invalidEntries.joinToString(", ")}"
+            return
+        }
+
+        val normalized = parsed.mappings.joinToString("\n") { it.toConfigLine() }
+        PortMappingStore.save(this, normalized)
+        mappingsInput.setText(normalized)
+        triggerServiceReload()
+        refreshNetworkInfo()
+
+        mappingStatusText.text = if (parsed.mappings.isEmpty()) {
+            "已保存：当前端口映射清单为空（不监听任何转发端口）。"
+        } else {
+            "已保存并生效：共 ${parsed.mappings.size} 条端口映射（无需拔插 USB）。"
+        }
+    }
+
+    private fun resetDefaultPortMappings() {
+        val defaultRaw = PortMappingStore.resetDefault(this)
+        mappingsInput.setText(defaultRaw)
+        triggerServiceReload()
+        refreshNetworkInfo()
+        mappingStatusText.text = "已恢复默认映射（31118→21118 RustDesk，32222→22 SSH）并生效。"
+    }
+
+    private fun refreshMappingStatusSummary() {
+        val mappings = PortMappingStore.loadMappings(this)
+        mappingStatusText.text = "当前生效映射：${mappings.size} 条（手机监听端口 1024~65535 → PC 127.0.0.1）"
+        val first = mappings.firstOrNull()
+        selfTestBtn.text = if (first != null) {
+            "回程自检 (${first.listenPort} → PC ${first.targetPort} → 回包)"
+        } else {
+            "回程自检（请先添加至少一条端口映射）"
         }
     }
 
@@ -172,13 +266,7 @@ class MainActivity : AppCompatActivity() {
         val normalized = parsed.rules.joinToString("\n") { it.canonical }
         LanConfigStore.save(this, enabled, normalized)
         whitelistInput.setText(normalized)
-
-        if (BridgeService.isRunning) {
-            val reloadIntent = Intent(this, BridgeService::class.java).apply {
-                action = BridgeService.ACTION_RELOAD_POLICY
-            }
-            startService(reloadIntent)
-        }
+        triggerServiceReload()
 
         refreshNetworkInfo()
         lanStatusText.text = when {
@@ -213,11 +301,14 @@ class MainActivity : AppCompatActivity() {
         val tsIp = TailscalePortForwarder.findTailscaleAddress()?.hostAddress
         val lanIps = LanAccessPolicy.findLanAddresses().mapNotNull { it.hostAddress }
         val policy = LanConfigStore.loadPolicy(this)
+        val mappings = PortMappingStore.loadMappings(this)
 
         val sb = StringBuilder()
         if (tsIp != null) {
             sb.appendLine("Tailscale IP: $tsIp")
-            sb.appendLine("• 控制离线 PC: $tsIp:31118 (RustDesk) / :32222 (SSH)")
+            for (m in mappings) {
+                sb.appendLine("• $tsIp${m.toDisplaySummary()}")
+            }
         } else {
             sb.appendLine("Tailscale: 未检测到 (100.64.0.0/10)")
         }
@@ -226,15 +317,18 @@ class MainActivity : AppCompatActivity() {
             if (lanIps.isNotEmpty()) {
                 val primaryLan = lanIps.first()
                 sb.appendLine("局域网 IP: ${lanIps.joinToString(", ")}")
-                sb.append("• 局域网直连 PC: $primaryLan:31118 (RustDesk) / :32222 (SSH)")
+                for (m in mappings) {
+                    sb.appendLine("• $primaryLan${m.toDisplaySummary()}")
+                }
             } else {
-                sb.append("局域网 IP: 未检测到 Wi-Fi/以太网局域网地址")
+                sb.appendLine("局域网 IP: 未检测到 Wi-Fi/以太网局域网地址")
             }
         } else if (tsIp == null) {
-            sb.append("当前未开启局域网接入，监听地址回退至 127.0.0.1。")
+            sb.appendLine("当前未开启局域网接入，监听地址回退至 127.0.0.1。")
         }
 
         portMapText.text = sb.toString().trim()
+        refreshMappingStatusSummary()
     }
 
     private fun checkAndAttachAccessory(sourceIntent: Intent?, forceRestart: Boolean) {
@@ -274,17 +368,24 @@ class MainActivity : AppCompatActivity() {
         startForegroundService(svc)
     }
 
-    /** G5 built-in return-path self-test: connects to local 31118 -> USB -> PC 21118 -> reads return bytes */
+    /** G5 built-in return-path self-test: connects to first mapped port -> USB -> PC target -> reads return bytes */
     private fun runReturnPathSelfTest() {
+        val first = PortMappingStore.loadMappings(this).firstOrNull()
+        if (first == null) {
+            selfTestText.text = "自检跳过：当前端口映射清单为空，请先配置至少一条映射。"
+            return
+        }
         val rawHost = BridgeService.boundHost
         val host = if (rawHost == "0.0.0.0") "127.0.0.1" else rawHost
-        selfTestText.text = "正在执行回程自检 ($host:31118)..."
+        val listenPort = first.listenPort
+        val targetAddr = first.targetAddr
+        selfTestText.text = "正在执行回程自检 ($host:$listenPort → PC $targetAddr)..."
         uiScope.launch {
             val result = withContext(Dispatchers.IO) {
                 val startMs = System.currentTimeMillis()
                 try {
                     Socket().use { sock ->
-                        sock.connect(InetSocketAddress(host, 31118), 3000)
+                        sock.connect(InetSocketAddress(host, listenPort), 3000)
                         sock.soTimeout = 3000
                         val probe = "ZERONET_SELF_TEST_PING\n".toByteArray(Charsets.UTF_8)
                         sock.getOutputStream().write(probe)
@@ -297,7 +398,7 @@ class MainActivity : AppCompatActivity() {
                             val preview = String(buf, 0, n, Charsets.UTF_8).trim().take(80)
                             "回程自检通过！收到 PC 回包 ($n 字节, ${elapsed}ms): $preview"
                         } else {
-                            "回程自检失败：连接已建立但对端立即关闭（PC 侧 127.0.0.1:21118 可能未启动服务）"
+                            "回程自检失败：连接已建立但对端立即关闭（PC 侧 $targetAddr 可能未启动服务）"
                         }
                     }
                 } catch (e: Exception) {

@@ -207,7 +207,7 @@ pub async fn run_bridge_loop(
                             debug!(?msg, "received control msg");
                             match msg {
                                 ControlMsg::OpenForward { channel_id, target } => {
-                                    if !allowed_targets.contains(&target) {
+                                    if !is_target_allowed(&allowed_targets, &target) {
                                         warn!(channel_id, %target, "rejected non-whitelisted forward target");
                                         let ack = serde_json::to_vec(&ControlMsg::ForwardAck {
                                             channel_id,
@@ -371,4 +371,40 @@ pub async fn run_bridge_loop(
         }
     }
     Ok(())
+}
+
+pub fn is_target_allowed(allowed_targets: &HashSet<String>, target: &str) -> bool {
+    if allowed_targets.contains(target) {
+        return true;
+    }
+    if allowed_targets.contains("127.0.0.1:*") {
+        if let Ok(addr) = target.parse::<std::net::SocketAddr>() {
+            return addr.ip().is_loopback() && addr.port() > 0;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_target_allowed;
+    use std::collections::HashSet;
+
+    #[test]
+    fn exact_whitelist_rejects_unlisted_ports() {
+        let allowed: HashSet<String> = ["127.0.0.1:21118".to_string()].into_iter().collect();
+        assert!(is_target_allowed(&allowed, "127.0.0.1:21118"));
+        assert!(!is_target_allowed(&allowed, "127.0.0.1:3389"));
+    }
+
+    #[test]
+    fn loopback_wildcard_allows_any_loopback_port_only() {
+        let allowed: HashSet<String> = ["127.0.0.1:*".to_string()].into_iter().collect();
+        assert!(is_target_allowed(&allowed, "127.0.0.1:21118"));
+        assert!(is_target_allowed(&allowed, "127.0.0.1:3389"));
+        assert!(is_target_allowed(&allowed, "127.0.0.1:8080"));
+        assert!(!is_target_allowed(&allowed, "127.0.0.1:0"));
+        assert!(!is_target_allowed(&allowed, "192.168.1.10:80"));
+        assert!(!is_target_allowed(&allowed, "0.0.0.0:22"));
+    }
 }

@@ -39,12 +39,9 @@ fn spawn_background_daemon() -> (TrayRuntime, std::thread::JoinHandle<()>) {
             .expect("build tokio runtime");
 
         rt.block_on(async move {
-            let allowed: HashSet<String> = [
-                "127.0.0.1:21118".to_string(),
-                "127.0.0.1:22".to_string(),
-            ]
-            .into_iter()
-            .collect();
+            // Allow any PC loopback (127.0.0.1:1..65535) target configured in Android's
+            // Docker-style port mapping list while strictly blocking non-loopback pivots.
+            let allowed: HashSet<String> = ["127.0.0.1:*".to_string()].into_iter().collect();
 
             let Ok((usb_tx, usb_rx, usb_thread)) = usb_aoa::spawn_aoa_transport(
                 shutdown.clone(),

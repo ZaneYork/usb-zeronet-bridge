@@ -1,0 +1,12 @@
+﻿# ZeroNet AOA WinUSB Driver package 2.3.3
+# generated 2026-12-17T16:00:01.9523701+08:00
+# verify: Get-FileHash -Algorithm SHA256 <file>   (or: sha256sum -c SHA256SUMS.txt)
+
+38fe08e2743f52290a355b904c065673e2a899875caa2411500911b0af2fd86b  drivers\Android_Accessory_Interface_(Interface_0).cat
+93064f7eb6675185d9bfe71d95c3da46227a6e5a138491f54d24b50975da4a20  drivers\aoa-accessory-18d1-2d01.inf
+6aa1e539bc3a4fff913ffc8f53d70c282cef605759562c7fda4bcdd6cbea69f6  drivers\aoa-winusb-libwdi.cer
+2e27fc1984a8d011d607a060f2a0013676c0345bb118859c64c88ed040eec333  drivers\huawei-12d1-107e-libwdi.cer
+ac34129164f2f1b15a533327eb1bc0d2e540b9323b510861e4b9564b992594d6  drivers\MTP_(Interface_0).cat
+660e2c175928938538bfdd90e5c299b138240b8dfa77dd21a0736e59696c333b  drivers\MTP_(Interface_0).inf
+3b01118b72c4eaefb22502973a318edd0140c7728e5bdbb2803b723decc25e6d  install-aoa-winusb.ps1
+9823ead9cf5667ece5abf3e24f2ce1765a548213fcc9d661f51b4febd237fe4b  README-OFFLINE.md

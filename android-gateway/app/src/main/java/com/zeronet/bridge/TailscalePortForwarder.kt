@@ -19,10 +19,10 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Listens on Tailscale CGNAT IP (100.64.0.0/10) by default, or on 0.0.0.0 when
- * LAN access is explicitly enabled in [accessPolicy], forwarding dedicated high ports
- * (31118 -> PC RustDesk 21118, 32222 -> PC SSH 22).
+ * LAN access is explicitly enabled in [accessPolicy], forwarding configurable Docker-style
+ * port mappings (default: 31118 -> PC 21118 RustDesk, 32222 -> PC 22 SSH).
  *
- * Security (v2.3.3):
+ * Security:
  * - Every accepted socket is verified against [accessPolicy] (fail-closed IP/CIDR whitelist)
  *   BEFORE allocating a USB channel or sending OpenForward to the offline PC.
  * - Non-loopback clients are subject to per-IP connection rate limiting and concurrency caps.
@@ -38,7 +38,8 @@ class TailscalePortForwarder(
         val socket: Socket,
         val writeQueue: Channel<ByteArray>,
         val remoteIp: String?,
-        val countedPerIp: Boolean
+        val countedPerIp: Boolean,
+        val pcTarget: String
     )
 
     @Volatile
@@ -58,10 +59,8 @@ class TailscalePortForwarder(
         private set
 
     @Volatile
-    private var configuredRustdeskPort: Int = 31118
-
-    @Volatile
-    private var configuredSshPort: Int = 32222
+    var activeMappings: List<PortMapping> = PortMapping.defaults()
+        private set
 
     fun updateUsbSender(newSender: (WireFrame) -> Boolean) {
         usbSender = newSender
@@ -83,41 +82,51 @@ class TailscalePortForwarder(
     }
 
     fun start(
-        rustdeskPort: Int = 31118,
-        sshPort: Int = 32222,
+        mappings: List<PortMapping> = PortMapping.defaults(),
         bindAddrOverride: InetAddress? = null
     ): String {
-        configuredRustdeskPort = rustdeskPort
-        configuredSshPort = sshPort
+        activeMappings = mappings.toList()
         val bindAddr = bindAddrOverride ?: resolveBindAddress(accessPolicy)
         boundHost = bindAddr.hostAddress ?: "127.0.0.1"
-        startListener(bindAddr, rustdeskPort, "127.0.0.1:21118")
-        if (sshPort > 0) {
-            startListener(bindAddr, sshPort, "127.0.0.1:22")
+        for (mapping in activeMappings) {
+            startListener(bindAddr, mapping.listenPort, mapping.targetAddr)
         }
         return boundHost
     }
 
     /**
-     * Updates access policy and rebinds listeners if the bind mode (Tailscale-only vs 0.0.0.0)
-     * changed, without interrupting the underlying USB AOA transport.
+     * Updates access policy and/or port mappings, rebinding ServerSockets only when
+     * the bind address or mapping list changed, without interrupting USB AOA transport.
      */
-    fun rebindListeners(newPolicy: LanAccessPolicy): String {
+    fun rebindListeners(
+        newPolicy: LanAccessPolicy,
+        newMappings: List<PortMapping> = activeMappings
+    ): String {
         val oldBind = boundHost
+        val oldSignature = activeMappings.map { it.listenPort to it.targetAddr }
+        val newSignature = newMappings.map { it.listenPort to it.targetAddr }
+
         accessPolicy = newPolicy
+        activeMappings = newMappings.toList()
+
         val nextAddr = resolveBindAddress(newPolicy)
         val nextHost = nextAddr.hostAddress ?: "127.0.0.1"
+        val allowedTargets = activeMappings.map { it.targetAddr }.toSet()
 
-        // Disconnect any currently active clients that are no longer allowed by the new policy
+        // Disconnect any currently active clients that are no longer allowed by policy or mapping list
         val keys = activeConns.keys.toList()
         for (k in keys) {
             val conn = activeConns[k] ?: continue
-            if (!newPolicy.isAllowed(conn.socket.inetAddress)) {
+            if (!newPolicy.isAllowed(conn.socket.inetAddress) || conn.pcTarget !in allowedTargets) {
                 closeChannel(k, notifyPc = true)
             }
         }
 
-        if (nextHost == oldBind && synchronized(serverSockets) { serverSockets.isNotEmpty() }) {
+        val bindChanged = nextHost != oldBind
+        val mappingsChanged = oldSignature != newSignature
+        val listenersEmpty = synchronized(serverSockets) { serverSockets.isEmpty() }
+
+        if (!bindChanged && !mappingsChanged && (!listenersEmpty || activeMappings.isEmpty())) {
             return boundHost
         }
 
@@ -126,9 +135,8 @@ class TailscalePortForwarder(
             serverSockets.clear()
         }
         boundHost = nextHost
-        startListener(nextAddr, configuredRustdeskPort, "127.0.0.1:21118")
-        if (configuredSshPort > 0) {
-            startListener(nextAddr, configuredSshPort, "127.0.0.1:22")
+        for (mapping in activeMappings) {
+            startListener(nextAddr, mapping.listenPort, mapping.targetAddr)
         }
         return boundHost
     }
@@ -264,7 +272,8 @@ class TailscalePortForwarder(
             socket = sock,
             writeQueue = writeQueue,
             remoteIp = remoteIp,
-            countedPerIp = enforceLimits
+            countedPerIp = enforceLimits,
+            pcTarget = pcTarget
         )
 
         val openMsg = JSONObject()

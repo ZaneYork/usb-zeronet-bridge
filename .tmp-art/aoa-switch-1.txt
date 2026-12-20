@@ -1,0 +1,196 @@
+﻿cargo.exe : warning: unused field `license` in `workspace.package`
+所在位置 行:2 字符: 8
++ $out = & cargo run -q --example usb_probe -p pc-bridge -- switch 2>&1 ...
++        ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (warning: unused...kspace.package`:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  --> Cargo.toml:11:1
+   |
+11 | license = "MIT"
+   | ^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.license`
+warning: unused field `authors` in `workspace.package`
+  --> Cargo.toml:12:1
+   |
+12 | authors = ["USB-ZeroNet-Bridge Contributors"]
+   | ^^^^^^^
+   |
+help: consider removing the field `workspace.package.authors`
+== before :: total devices: 8 ==
+bus=3 addr=1 vid=5986 pid=215e class=ef sub=02 proto=01 speed=High
+    str[1] = SunplusIT Inc
+    str[2] = Integrated RGB Camera
+    str[3] = 01.00.00
+    AOA GET_PROTOCOL -> Pipe
+      iface=0 alt=0 class=0e sub=01 proto=01 eps=1
+        ep 87 transfer=Interrupt max_packet=16 interval=8
+      iface=1 alt=0 class=0e sub=02 proto=01 eps=0
+      iface=1 alt=1 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=192 interval=1
+      iface=1 alt=2 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=384 interval=1
+      iface=1 alt=3 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=512 interval=1
+      iface=1 alt=4 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=640 interval=1
+      iface=1 alt=5 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=800 interval=1
+      iface=1 alt=6 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=944 interval=1
+      iface=1 alt=7 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=2688 interval=1
+      iface=1 alt=8 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=2848 interval=1
+      iface=1 alt=9 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=3040 interval=1
+      iface=1 alt=10 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=5056 interval=1
+      iface=1 alt=11 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=5116 interval=1
+      iface=2 alt=0 class=0e sub=01 proto=01 eps=1
+        ep 84 transfer=Interrupt max_packet=16 interval=8
+      iface=3 alt=0 class=0e sub=02 proto=01 eps=0
+      iface=3 alt=1 class=0e sub=02 proto=01 eps=1
+        ep 82 transfer=Isochronous max_packet=2688 interval=1
+      iface=4 alt=0 class=fe sub=01 proto=01 eps=0
+    SEND_STRING[0] manufacturer -> Pipe
+    SEND_STRING[1] model -> Pipe
+    SEND_STRING[2] description -> Pipe
+    SEND_STRING[3] version -> Pipe
+    SEND_STRING[4] uri -> Pipe
+    SEND_STRING[5] serial -> Pipe
+    START -> Pipe
+bus=4 addr=2 vid=0489 pid=e0cd class=ef sub=02 proto=01 speed=High
+    open failed: NotFound
+bus=2 addr=0 vid=1022 pid=15c0 class=09 sub=00 proto=03 speed=Super
+    open failed: NotSupported
+bus=3 addr=0 vid=1022 pid=15ba class=09 sub=00 proto=03 speed=Super
+    open failed: NotSupported
+bus=4 addr=3 vid=12d1 pid=107e class=00 sub=00 proto=00 speed=High
+    str[1] = HUAWEI
+    str[2] = NOH-AN00
+    str[3] = PQY0221204049302
+    AOA GET_PROTOCOL -> 2 bytes, version=2
+      iface=0 alt=0 class=ff sub=ff proto=00 eps=3
+        ep 81 transfer=Bulk max_packet=512 interval=0
+        ep 01 transfer=Bulk max_packet=512 interval=0
+        ep 82 transfer=Interrupt max_packet=28 interval=6
+      iface=1 alt=0 class=08 sub=06 proto=50 eps=2
+        ep 83 transfer=Bulk max_packet=512 interval=0
+        ep 02 transfer=Bulk max_packet=512 interval=1
+    SEND_STRING[0] manufacturer -> 14 bytes
+    SEND_STRING[1] model -> 18 bytes
+    SEND_STRING[2] description -> 24 bytes
+    SEND_STRING[3] version -> 4 bytes
+    SEND_STRING[4] uri -> 47 bytes
+    SEND_STRING[5] serial -> 12 bytes
+    START -> 6 bytes
+bus=4 addr=1 vid=1ea7 pid=0064 class=00 sub=00 proto=00 speed=Full
+    str[1] = 2.4G Mouse
+    str[2] = HS6209
+    str[3] = HS6209
+    AOA GET_PROTOCOL -> NotSupported
+      iface=0 alt=0 class=03 sub=01 proto=02 eps=1
+        ep 81 transfer=Interrupt max_packet=8 interval=2
+    SEND_STRING[0] manufacturer -> NotSupported
+    SEND_STRING[1] model -> NotSupported
+    SEND_STRING[2] description -> NotSupported
+    SEND_STRING[3] version -> NotSupported
+    SEND_STRING[4] uri -> NotSupported
+    SEND_STRING[5] serial -> NotSupported
+    START -> NotSupported
+bus=4 addr=0 vid=1022 pid=15b9 class=09 sub=00 proto=03 speed=Super
+    open failed: NotSupported
+bus=1 addr=0 vid=1022 pid=15c1 class=09 sub=00 proto=03 speed=Super
+    open failed: NotSupported
+== after switch :: total devices: 8 ==
+bus=3 addr=1 vid=5986 pid=215e class=ef sub=02 proto=01 speed=High
+    str[1] = SunplusIT Inc
+    str[2] = Integrated RGB Camera
+    str[3] = 01.00.00
+    AOA GET_PROTOCOL -> Pipe
+      iface=0 alt=0 class=0e sub=01 proto=01 eps=1
+        ep 87 transfer=Interrupt max_packet=16 interval=8
+      iface=1 alt=0 class=0e sub=02 proto=01 eps=0
+      iface=1 alt=1 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=192 interval=1
+      iface=1 alt=2 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=384 interval=1
+      iface=1 alt=3 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=512 interval=1
+      iface=1 alt=4 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=640 interval=1
+      iface=1 alt=5 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=800 interval=1
+      iface=1 alt=6 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=944 interval=1
+      iface=1 alt=7 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=2688 interval=1
+      iface=1 alt=8 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=2848 interval=1
+      iface=1 alt=9 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=3040 interval=1
+      iface=1 alt=10 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=5056 interval=1
+      iface=1 alt=11 class=0e sub=02 proto=01 eps=1
+        ep 81 transfer=Isochronous max_packet=5116 interval=1
+      iface=2 alt=0 class=0e sub=01 proto=01 eps=1
+        ep 84 transfer=Interrupt max_packet=16 interval=8
+      iface=3 alt=0 class=0e sub=02 proto=01 eps=0
+      iface=3 alt=1 class=0e sub=02 proto=01 eps=1
+        ep 82 transfer=Isochronous max_packet=2688 interval=1
+      iface=4 alt=0 class=fe sub=01 proto=01 eps=0
+    SEND_STRING[0] manufacturer -> Pipe
+    SEND_STRING[1] model -> Pipe
+    SEND_STRING[2] description -> Pipe
+    SEND_STRING[3] version -> Pipe
+    SEND_STRING[4] uri -> Pipe
+    SEND_STRING[5] serial -> Pipe
+    START -> Pipe
+bus=4 addr=2 vid=0489 pid=e0cd class=ef sub=02 proto=01 speed=High
+    open failed: NotFound
+bus=2 addr=0 vid=1022 pid=15c0 class=09 sub=00 proto=03 speed=Super
+    open failed: NotSupported
+bus=3 addr=0 vid=1022 pid=15ba class=09 sub=00 proto=03 speed=Super
+    open failed: NotSupported
+bus=4 addr=3 vid=12d1 pid=107e class=00 sub=00 proto=00 speed=High
+    str[1] = HUAWEI
+    str[2] = NOH-AN00
+    str[3] = PQY0221204049302
+    AOA GET_PROTOCOL -> 2 bytes, version=2
+      iface=0 alt=0 class=ff sub=ff proto=00 eps=3
+        ep 81 transfer=Bulk max_packet=512 interval=0
+        ep 01 transfer=Bulk max_packet=512 interval=0
+        ep 82 transfer=Interrupt max_packet=28 interval=6
+      iface=1 alt=0 class=08 sub=06 proto=50 eps=2
+        ep 83 transfer=Bulk max_packet=512 interval=0
+        ep 02 transfer=Bulk max_packet=512 interval=1
+    SEND_STRING[0] manufacturer -> 14 bytes
+    SEND_STRING[1] model -> 18 bytes
+    SEND_STRING[2] description -> 24 bytes
+    SEND_STRING[3] version -> 4 bytes
+    SEND_STRING[4] uri -> 47 bytes
+    SEND_STRING[5] serial -> 12 bytes
+    START -> 6 bytes
+bus=4 addr=1 vid=1ea7 pid=0064 class=00 sub=00 proto=00 speed=Full
+    str[1] = 2.4G Mouse
+    str[2] = HS6209
+    str[3] = HS6209
+    AOA GET_PROTOCOL -> NotSupported
+      iface=0 alt=0 class=03 sub=01 proto=02 eps=1
+        ep 81 transfer=Interrupt max_packet=8 interval=2
+    SEND_STRING[0] manufacturer -> NotSupported
+    SEND_STRING[1] model -> NotSupported
+    SEND_STRING[2] description -> NotSupported
+    SEND_STRING[3] version -> NotSupported
+    SEND_STRING[4] uri -> NotSupported
+    SEND_STRING[5] serial -> NotSupported
+    START -> NotSupported
+bus=4 addr=0 vid=1022 pid=15b9 class=09 sub=00 proto=03 speed=Super
+    open failed: NotSupported
+bus=1 addr=0 vid=1022 pid=15c1 class=09 sub=00 proto=03 speed=Super
+    open failed: NotSupported
+
